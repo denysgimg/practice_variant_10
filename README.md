@@ -49,6 +49,7 @@ practice_variant_10/
 ├── services.py      # бізнес-логіка
 ├── database.py      # робота з SQLite
 ├── docs/            # вимоги, UML-діаграми, тестова документація
+│   └── diagrams/    # вихідні файли діаграм (SVG)
 └── tests/           # автоматизовані тести
 ```
 
@@ -56,9 +57,13 @@ practice_variant_10/
 
 - [Аналіз предметної області](docs/domain-analysis.md)
 - [Вимоги, User Stories, бізнес-правила](docs/requirements.md)
+- [Варіанти використання і сценарії](docs/scenarios.md), [Use Case Diagram](docs/use-case.png)
+- [Модель даних і база даних](docs/data-model.md), [Class Diagram](docs/class-diagram.png), [ER-діаграма](docs/er-diagram.png)
 
 ## Стан розробки
 
 - [x] День 1: аналіз предметної області, структура проєкту
 - [x] День 2: функціональні вимоги, User Stories, бізнес-правила
-- [ ] День 3: Use Case діаграма і сценарії
+- [x] День 3: Use Case діаграма і сценарії
+- [x] День 4: Class Diagram, проєктування бази даних (ER)
+- [ ] День 5: початкова структура застосунку і консольне меню
