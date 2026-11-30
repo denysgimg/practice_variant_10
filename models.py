@@ -1,71 +1,269 @@
-"""Класи предметної області: Game, Client, Rental, Fine.
+"""Класи предметної області: Game, Client, Rental, Fine і перелік RentalStatus.
 
-День 5: каркас класів (атрибути з Class Diagram, docs/data-model.md).
-Методи бізнес-правил (validate, take_copy, close, pay ...) будуть додані
-на наступних етапах.
+День 6: класи відповідають UML Class Diagram (docs/class-diagram.png,
+docs/data-model.md). Кожен клас має конструктор __init__, атрибути
+з діаграми, метод __str__ для виведення в консоль і методи поведінки,
+які перевіряють бізнес-правила (BR-xx з docs/requirements.md).
+
+Класи тут нічого не знають про базу даних: збереженням займається
+database.py, а сценаріями (видача, повернення) services.py.
 """
 
-from dataclasses import dataclass, field
+import re
 from datetime import date
 from enum import Enum
-from typing import Optional
+
+PHONE_PATTERN = re.compile(r"^\+380\d{9}$")  # BR-17: +380XXXXXXXXX
+NAME_MIN_LEN = 2
+NAME_MAX_LEN = 100
+MAX_PLAYERS_LIMIT = 20
+MAX_COPIES = 50
+
+
+def _check_name(value, field_name):
+    """BR-14: рядок від 2 до 100 символів (пробіли по краях не рахуються)."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name}: поле не може бути порожнім")
+    if not NAME_MIN_LEN <= len(value.strip()) <= NAME_MAX_LEN:
+        raise ValueError(
+            f"{field_name}: від {NAME_MIN_LEN} до {NAME_MAX_LEN} символів"
+        )
 
 
 class RentalStatus(Enum):
-    """Статус прокату."""
+    """Статус прокату (BR-10)."""
 
     ISSUED = "Видано"
     OVERDUE = "Прострочено"
     RETURNED = "Повернено"
 
+    def can_change_to(self, new):
+        """True, якщо перехід self -> new дозволений таблицею переходів."""
+        return new in _ALLOWED_TRANSITIONS[self]
 
-@dataclass
+    def __str__(self):
+        return self.value
+
+
+# Видано -> Прострочено / Повернено; Прострочено -> Повернено; Повернено -> нікуди.
+_ALLOWED_TRANSITIONS = {
+    RentalStatus.ISSUED: {RentalStatus.OVERDUE, RentalStatus.RETURNED},
+    RentalStatus.OVERDUE: {RentalStatus.RETURNED},
+    RentalStatus.RETURNED: set(),
+}
+
+
 class Game:
     """Настільна гра в каталозі."""
 
-    title: str
-    genre: str
-    min_players: int
-    max_players: int
-    age_limit: int
-    price_per_day: float
-    total_copies: int
-    available_copies: int
-    is_active: bool = True
-    id: Optional[int] = None
+    def __init__(self, title, genre, min_players, max_players, age_limit,
+                 price_per_day, total_copies, available_copies=None,
+                 is_active=True, id=None):
+        self.id = id
+        self.title = title
+        self.genre = genre
+        self.min_players = min_players
+        self.max_players = max_players
+        self.age_limit = age_limit
+        self.price_per_day = price_per_day
+        self.total_copies = total_copies
+        # нова гра: усі примірники вільні
+        self.available_copies = (
+            total_copies if available_copies is None else available_copies
+        )
+        self.is_active = is_active
+
+    def is_available(self):
+        """BR-01: гра активна і є хоча б один вільний примірник."""
+        return self.is_active and self.available_copies > 0
+
+    def suits_players(self, n):
+        """Чи підходить гра для компанії з n гравців."""
+        return self.min_players <= n <= self.max_players
+
+    def take_copy(self):
+        """Видати один примірник (зменшити available_copies на 1)."""
+        if not self.is_active:
+            raise ValueError(f"Гру «{self.title}» списано")
+        if self.available_copies <= 0:
+            raise ValueError(f"Немає вільних примірників гри «{self.title}»")
+        self.available_copies -= 1
+
+    def return_copy(self):
+        """Повернути один примірник (не більше total_copies)."""
+        if self.available_copies >= self.total_copies:
+            raise ValueError(f"Усі примірники гри «{self.title}» уже на місці")
+        self.available_copies += 1
+
+    def rented_copies(self):
+        """Скільки примірників зараз у клієнтів."""
+        return self.total_copies - self.available_copies
+
+    def deactivate(self):
+        """Списати гру (BR-12: тільки якщо всі примірники повернено)."""
+        if self.rented_copies() > 0:
+            raise ValueError(
+                f"Неможливо списати: зараз видано {self.rented_copies()} прим."
+            )
+        self.is_active = False
+
+    def validate(self):
+        """Перевірка даних за BR-14 – BR-16. При помилці кидає ValueError."""
+        _check_name(self.title, "Назва гри")
+        if not isinstance(self.genre, str) or not self.genre.strip():
+            raise ValueError("Жанр: поле не може бути порожнім")
+        if not 1 <= self.min_players <= self.max_players <= MAX_PLAYERS_LIMIT:
+            raise ValueError(
+                f"Кількість гравців: 1 ≤ мін ≤ макс ≤ {MAX_PLAYERS_LIMIT}"
+            )
+        if not 0 <= self.age_limit <= 18:
+            raise ValueError("Вікове обмеження: від 0 до 18")
+        if self.price_per_day <= 0:
+            raise ValueError("Ціна за день має бути більшою за 0")
+        if not 1 <= self.total_copies <= MAX_COPIES:
+            raise ValueError(f"Кількість примірників: від 1 до {MAX_COPIES}")
+        if not 0 <= self.available_copies <= self.total_copies:
+            raise ValueError("Вільних примірників не може бути більше, ніж усього")
+
+    def __str__(self):
+        if not self.is_active:
+            status = "списана"
+        elif self.available_copies > 0:
+            status = "доступна"
+        else:
+            status = "немає в наявності"
+        return (
+            f"[{self.id}] {self.title} ({self.genre}), "
+            f"{self.min_players}-{self.max_players} гравців, {self.age_limit}+, "
+            f"{self.price_per_day:.2f} грн/день, "
+            f"вільно {self.available_copies}/{self.total_copies}, {status}"
+        )
+
+    def __repr__(self):
+        return f"Game(id={self.id!r}, title={self.title!r})"
 
 
-@dataclass
 class Client:
     """Клієнт пункту прокату."""
 
-    full_name: str
-    phone: str
-    email: Optional[str] = None
-    registered_at: date = field(default_factory=date.today)
-    id: Optional[int] = None
+    def __init__(self, full_name, phone, email=None, registered_at=None, id=None):
+        self.id = id
+        self.full_name = full_name
+        self.phone = phone
+        self.email = email or None  # порожній рядок = email не вказано
+        self.registered_at = registered_at or date.today()
+
+    def validate(self):
+        """Перевірка ПІБ, телефону та email (BR-14, BR-17, BR-18).
+
+        Унікальність телефону перевіряє база даних (UNIQUE), бо для цього
+        потрібні всі інші клієнти.
+        """
+        _check_name(self.full_name, "ПІБ")
+        if not isinstance(self.phone, str) or not PHONE_PATTERN.match(self.phone):
+            raise ValueError("Телефон: формат +380XXXXXXXXX")
+        if self.email is not None:
+            local, _, domain = self.email.partition("@")
+            if (not local or "." not in domain
+                    or domain.startswith(".") or domain.endswith(".")):
+                raise ValueError("Email: має містити @ і крапку в домені")
+
+    def __str__(self):
+        email = self.email or "—"
+        return (
+            f"[{self.id}] {self.full_name}, тел. {self.phone}, email: {email}, "
+            f"зареєстровано {self.registered_at.isoformat()}"
+        )
+
+    def __repr__(self):
+        return f"Client(id={self.id!r}, full_name={self.full_name!r})"
 
 
-@dataclass
 class Rental:
-    """Прокат: видача гри клієнту."""
+    """Прокат: видача однієї гри одному клієнту."""
 
-    game_id: int
-    client_id: int
-    issue_date: date
-    due_date: date
-    cost: float
-    status: RentalStatus = RentalStatus.ISSUED
-    return_date: Optional[date] = None
-    id: Optional[int] = None
+    def __init__(self, game_id, client_id, issue_date, due_date, cost,
+                 status=RentalStatus.ISSUED, return_date=None, id=None):
+        self.id = id
+        self.game_id = game_id
+        self.client_id = client_id
+        self.issue_date = issue_date
+        self.due_date = due_date
+        self.return_date = return_date
+        self.cost = cost
+        self.status = status
+
+    def is_active(self):
+        """True, поки гру не повернули (статус «Видано» або «Прострочено»)."""
+        return self.status in (RentalStatus.ISSUED, RentalStatus.OVERDUE)
+
+    def days_overdue(self, on_date):
+        """Скільки днів прострочено на дату on_date (0, якщо не прострочено)."""
+        return max(0, (on_date - self.due_date).days)
+
+    def change_status(self, new):
+        """Змінити статус, якщо перехід дозволений (BR-10), інакше ValueError."""
+        if not self.status.can_change_to(new):
+            raise ValueError(
+                f"Недопустимий перехід статусу: {self.status} → {new}"
+            )
+        self.status = new
+
+    def mark_overdue(self, today):
+        """BR-08: перевести у «Прострочено», якщо today > due_date.
+
+        Повертає True, якщо статус змінився.
+        """
+        if self.status == RentalStatus.ISSUED and today > self.due_date:
+            self.change_status(RentalStatus.OVERDUE)
+            return True
+        return False
+
+    def close(self, return_date):
+        """Повернення гри: дата повернення і статус «Повернено» (BR-07, BR-10)."""
+        if return_date < self.issue_date:
+            raise ValueError("Дата повернення не може бути раніше дати видачі")
+        self.change_status(RentalStatus.RETURNED)
+        self.return_date = return_date
+
+    def __str__(self):
+        returned = self.return_date.isoformat() if self.return_date else "—"
+        return (
+            f"[{self.id}] гра #{self.game_id} → клієнт #{self.client_id}: "
+            f"{self.issue_date.isoformat()} … {self.due_date.isoformat()}, "
+            f"повернено: {returned}, {self.cost:.2f} грн, {self.status}"
+        )
+
+    def __repr__(self):
+        return f"Rental(id={self.id!r}, status={self.status.name})"
 
 
-@dataclass
 class Fine:
-    """Штраф за запізнення з поверненням."""
+    """Штраф за запізнення з поверненням (належить одному прокату)."""
 
-    rental_id: int
-    days_overdue: int
-    amount: float
-    is_paid: bool = False
-    id: Optional[int] = None
+    def __init__(self, rental_id, days_overdue, amount, is_paid=False, id=None):
+        if days_overdue <= 0:
+            raise ValueError("Штраф нараховується тільки за прострочення (> 0 днів)")
+        if amount <= 0:
+            raise ValueError("Сума штрафу має бути більшою за 0")
+        self.id = id
+        self.rental_id = rental_id
+        self.days_overdue = days_overdue
+        self.amount = amount
+        self.is_paid = is_paid
+
+    def pay(self):
+        """Позначити штраф сплаченим; ValueError, якщо вже сплачено."""
+        if self.is_paid:
+            raise ValueError("Штраф уже сплачено")
+        self.is_paid = True
+
+    def __str__(self):
+        paid = "сплачено" if self.is_paid else "НЕ сплачено"
+        return (
+            f"[{self.id}] штраф за прокат #{self.rental_id}: "
+            f"{self.days_overdue} дн., {self.amount:.2f} грн, {paid}"
+        )
+
+    def __repr__(self):
+        return f"Fine(id={self.id!r}, amount={self.amount!r}, is_paid={self.is_paid!r})"
