@@ -1,1 +1,312 @@
-"""Робота з базою даних SQLite."""
+"""Робота з базою даних SQLite: клас Database.
+
+День 6: модуль підготовлено до використання. Database створює таблиці
+(SQL з docs/data-model.md, розділ 9), виконує параметризовані запити
+і перетворює рядки таблиць на об'єкти з models.py і назад.
+
+Тут немає бізнес-правил: «чи можна видати гру» вирішує services.py,
+а «чи правильні дані» перевіряють самі класи (validate).
+"""
+
+import sqlite3
+from contextlib import contextmanager
+from datetime import date
+
+from models import Client, Fine, Game, Rental, RentalStatus
+
+DEFAULT_PATH = "rental.db"
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS clients (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    full_name     TEXT NOT NULL,
+    phone         TEXT NOT NULL UNIQUE,
+    email         TEXT,
+    registered_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS games (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    title            TEXT NOT NULL,
+    genre            TEXT NOT NULL,
+    min_players      INTEGER NOT NULL CHECK (min_players >= 1),
+    max_players      INTEGER NOT NULL CHECK (max_players >= min_players),
+    age_limit        INTEGER NOT NULL CHECK (age_limit BETWEEN 0 AND 18),
+    price_per_day    REAL    NOT NULL CHECK (price_per_day > 0),
+    total_copies     INTEGER NOT NULL CHECK (total_copies BETWEEN 1 AND 50),
+    available_copies INTEGER NOT NULL CHECK (available_copies BETWEEN 0 AND total_copies),
+    is_active        INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS rentals (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    game_id     INTEGER NOT NULL REFERENCES games(id),
+    client_id   INTEGER NOT NULL REFERENCES clients(id),
+    issue_date  TEXT NOT NULL,
+    due_date    TEXT NOT NULL,
+    return_date TEXT,
+    cost        REAL NOT NULL,
+    status      TEXT NOT NULL CHECK (status IN ('ISSUED', 'OVERDUE', 'RETURNED'))
+);
+
+CREATE TABLE IF NOT EXISTS fines (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    rental_id    INTEGER NOT NULL UNIQUE REFERENCES rentals(id),
+    days_overdue INTEGER NOT NULL CHECK (days_overdue > 0),
+    amount       REAL    NOT NULL CHECK (amount > 0),
+    is_paid      INTEGER NOT NULL DEFAULT 0
+);
+"""
+
+
+def _to_date(text):
+    return date.fromisoformat(text) if text else None
+
+
+def _from_date(value):
+    return value.isoformat() if value else None
+
+
+class Database:
+    """Доступ до SQLite: з'єднання, таблиці, CRUD для 4 класів."""
+
+    def __init__(self, path=DEFAULT_PATH):
+        self.path = path
+        self.connection = sqlite3.connect(path)
+        self.connection.row_factory = sqlite3.Row
+        self.connection.execute("PRAGMA foreign_keys = ON")
+        self._in_transaction = False
+        self.create_tables()
+
+    # ---------- службові методи ----------
+
+    def create_tables(self):
+        self.connection.executescript(SCHEMA)
+        self.connection.commit()
+
+    def close(self):
+        self.connection.close()
+
+    @contextmanager
+    def transaction(self):
+        """Кілька змін як одна: або зберігаються всі, або жодна."""
+        self._in_transaction = True
+        try:
+            yield
+            self.connection.commit()
+        except Exception:
+            self.connection.rollback()
+            raise
+        finally:
+            self._in_transaction = False
+
+    def _execute(self, sql, params=()):
+        cursor = self.connection.execute(sql, params)
+        if not self._in_transaction:
+            self.connection.commit()
+        return cursor
+
+    def _query(self, sql, params=()):
+        return self.connection.execute(sql, params).fetchall()
+
+    # ---------- рядок таблиці -> об'єкт ----------
+
+    @staticmethod
+    def _row_to_game(row):
+        return Game(
+            id=row["id"], title=row["title"], genre=row["genre"],
+            min_players=row["min_players"], max_players=row["max_players"],
+            age_limit=row["age_limit"], price_per_day=row["price_per_day"],
+            total_copies=row["total_copies"],
+            available_copies=row["available_copies"],
+            is_active=bool(row["is_active"]),
+        )
+
+    @staticmethod
+    def _row_to_client(row):
+        return Client(
+            id=row["id"], full_name=row["full_name"], phone=row["phone"],
+            email=row["email"], registered_at=_to_date(row["registered_at"]),
+        )
+
+    @staticmethod
+    def _row_to_rental(row):
+        return Rental(
+            id=row["id"], game_id=row["game_id"], client_id=row["client_id"],
+            issue_date=_to_date(row["issue_date"]),
+            due_date=_to_date(row["due_date"]),
+            return_date=_to_date(row["return_date"]),
+            cost=row["cost"], status=RentalStatus[row["status"]],
+        )
+
+    @staticmethod
+    def _row_to_fine(row):
+        return Fine(
+            id=row["id"], rental_id=row["rental_id"],
+            days_overdue=row["days_overdue"], amount=row["amount"],
+            is_paid=bool(row["is_paid"]),
+        )
+
+    # ---------- ігри ----------
+
+    def add_game(self, game):
+        cursor = self._execute(
+            "INSERT INTO games (title, genre, min_players, max_players, age_limit,"
+            " price_per_day, total_copies, available_copies, is_active)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (game.title, game.genre, game.min_players, game.max_players,
+             game.age_limit, game.price_per_day, game.total_copies,
+             game.available_copies, int(game.is_active)),
+        )
+        game.id = cursor.lastrowid
+        return game
+
+    def get_game(self, game_id):
+        rows = self._query("SELECT * FROM games WHERE id = ?", (game_id,))
+        return self._row_to_game(rows[0]) if rows else None
+
+    def update_game(self, game):
+        self._execute(
+            "UPDATE games SET title = ?, genre = ?, min_players = ?, max_players = ?,"
+            " age_limit = ?, price_per_day = ?, total_copies = ?,"
+            " available_copies = ?, is_active = ? WHERE id = ?",
+            (game.title, game.genre, game.min_players, game.max_players,
+             game.age_limit, game.price_per_day, game.total_copies,
+             game.available_copies, int(game.is_active), game.id),
+        )
+
+    def delete_game(self, game_id):
+        self._execute("DELETE FROM games WHERE id = ?", (game_id,))
+
+    def list_games(self, only_active=False):
+        sql = "SELECT * FROM games"
+        if only_active:
+            sql += " WHERE is_active = 1"
+        return [self._row_to_game(r) for r in self._query(sql + " ORDER BY title")]
+
+    def search_games(self, text="", genre=None, players=None, only_available=False,
+                     order_by="title"):
+        """Пошук за частиною назви, фільтр за жанром / кількістю гравців / наявністю."""
+        allowed_order = {"title", "price_per_day", "genre", "age_limit"}
+        if order_by not in allowed_order:
+            raise ValueError(f"Сортування можливе за: {', '.join(sorted(allowed_order))}")
+        sql = "SELECT * FROM games WHERE 1 = 1"
+        params = []
+        if genre:
+            sql += " AND genre = ?"
+            params.append(genre)
+        if players is not None:
+            sql += " AND min_players <= ? AND max_players >= ?"
+            params += [players, players]
+        if only_available:
+            sql += " AND is_active = 1 AND available_copies > 0"
+        sql += f" ORDER BY {order_by}"  # order_by перевірено списком вище
+        games = [self._row_to_game(r) for r in self._query(sql, params)]
+        # LIKE у SQLite не розрізняє регістр тільки для латиниці,
+        # тому пошук за назвою (кирилиця) робимо в Python
+        text = text.strip().casefold()
+        return [g for g in games if text in g.title.casefold()]
+
+    # ---------- клієнти ----------
+
+    def add_client(self, client):
+        try:
+            cursor = self._execute(
+                "INSERT INTO clients (full_name, phone, email, registered_at)"
+                " VALUES (?, ?, ?, ?)",
+                (client.full_name, client.phone, client.email,
+                 _from_date(client.registered_at)),
+            )
+        except sqlite3.IntegrityError:
+            raise ValueError("Клієнт з таким телефоном уже існує") from None
+        client.id = cursor.lastrowid
+        return client
+
+    def get_client(self, client_id):
+        rows = self._query("SELECT * FROM clients WHERE id = ?", (client_id,))
+        return self._row_to_client(rows[0]) if rows else None
+
+    def update_client(self, client):
+        try:
+            self._execute(
+                "UPDATE clients SET full_name = ?, phone = ?, email = ? WHERE id = ?",
+                (client.full_name, client.phone, client.email, client.id),
+            )
+        except sqlite3.IntegrityError:
+            raise ValueError("Клієнт з таким телефоном уже існує") from None
+
+    def delete_client(self, client_id):
+        self._execute("DELETE FROM clients WHERE id = ?", (client_id,))
+
+    def list_clients(self):
+        rows = self._query("SELECT * FROM clients ORDER BY full_name")
+        return [self._row_to_client(r) for r in rows]
+
+    # ---------- прокати ----------
+
+    def add_rental(self, rental):
+        cursor = self._execute(
+            "INSERT INTO rentals (game_id, client_id, issue_date, due_date,"
+            " return_date, cost, status) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (rental.game_id, rental.client_id, _from_date(rental.issue_date),
+             _from_date(rental.due_date), _from_date(rental.return_date),
+             rental.cost, rental.status.name),
+        )
+        rental.id = cursor.lastrowid
+        return rental
+
+    def get_rental(self, rental_id):
+        rows = self._query("SELECT * FROM rentals WHERE id = ?", (rental_id,))
+        return self._row_to_rental(rows[0]) if rows else None
+
+    def update_rental(self, rental):
+        self._execute(
+            "UPDATE rentals SET return_date = ?, status = ? WHERE id = ?",
+            (_from_date(rental.return_date), rental.status.name, rental.id),
+        )
+
+    def list_rentals(self, client_id=None, game_id=None, statuses=None):
+        """Прокати з фільтром за клієнтом, грою і списком статусів."""
+        sql = "SELECT * FROM rentals WHERE 1 = 1"
+        params = []
+        if client_id is not None:
+            sql += " AND client_id = ?"
+            params.append(client_id)
+        if game_id is not None:
+            sql += " AND game_id = ?"
+            params.append(game_id)
+        if statuses:
+            sql += f" AND status IN ({', '.join('?' * len(statuses))})"
+            params += [s.name for s in statuses]
+        rows = self._query(sql + " ORDER BY issue_date, id", params)
+        return [self._row_to_rental(r) for r in rows]
+
+    # ---------- штрафи ----------
+
+    def add_fine(self, fine):
+        cursor = self._execute(
+            "INSERT INTO fines (rental_id, days_overdue, amount, is_paid)"
+            " VALUES (?, ?, ?, ?)",
+            (fine.rental_id, fine.days_overdue, fine.amount, int(fine.is_paid)),
+        )
+        fine.id = cursor.lastrowid
+        return fine
+
+    def get_fine(self, fine_id):
+        rows = self._query("SELECT * FROM fines WHERE id = ?", (fine_id,))
+        return self._row_to_fine(rows[0]) if rows else None
+
+    def update_fine(self, fine):
+        self._execute("UPDATE fines SET is_paid = ? WHERE id = ?",
+                      (int(fine.is_paid), fine.id))
+
+    def list_fines(self, client_id=None, only_unpaid=False):
+        sql = "SELECT f.* FROM fines f JOIN rentals r ON r.id = f.rental_id WHERE 1 = 1"
+        params = []
+        if client_id is not None:
+            sql += " AND r.client_id = ?"
+            params.append(client_id)
+        if only_unpaid:
+            sql += " AND f.is_paid = 0"
+        rows = self._query(sql + " ORDER BY f.id", params)
+        return [self._row_to_fine(r) for r in rows]

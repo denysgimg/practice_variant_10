@@ -1,24 +1,38 @@
 """Точка входу: консольне меню системи прокату настільних ігор."""
 
+from database import Database
 from services import RentalService
 
 APP_NAME = "Система управління прокатом настільних ігор"
 VARIANT = 10
 EXIT_CHOICE = "0"
+NOT_IMPLEMENTED = "Функція буде реалізована пізніше."
+
+
+def not_ready():
+    """Заглушка пункту меню: введення даних з клавіатури буде на наступних днях.
+
+    Логіка вже є в RentalService (services.py), її можна перевірити в demo.py.
+    """
+    return NOT_IMPLEMENTED
 
 
 def build_menu(service):
-    """Пункти меню: номер -> (назва, функція-обробник)."""
+    """Пункти меню: номер -> (назва, функція-обробник).
+
+    service (RentalService) передається, щоб на наступних днях підключити
+    до пунктів меню його методи: issue_game, return_game, pay_fine ...
+    """
     return {
-        "1": ("Каталог ігор", service.manage_games),
-        "2": ("Клієнти", service.manage_clients),
-        "3": ("Видати гру", service.issue_game),
-        "4": ("Повернути гру", service.return_game),
-        "5": ("Прострочені прокати", service.show_overdue),
-        "6": ("Сплатити штраф", service.pay_fine),
-        "7": ("Пошук і фільтрація ігор", service.search_games),
-        "8": ("Історія клієнта", service.client_history),
-        "9": ("Статистика", service.show_statistics),
+        "1": ("Каталог ігор", not_ready),
+        "2": ("Клієнти", not_ready),
+        "3": ("Видати гру", not_ready),
+        "4": ("Повернути гру", not_ready),
+        "5": ("Прострочені прокати", not_ready),
+        "6": ("Сплатити штраф", not_ready),
+        "7": ("Пошук і фільтрація ігор", not_ready),
+        "8": ("Історія клієнта", not_ready),
+        "9": ("Статистика", not_ready),
     }
 
 
@@ -53,8 +67,9 @@ def handle_choice(choice, menu):
     return True
 
 
-def main():
-    service = RentalService()
+def main(db_path="rental.db"):
+    db = Database(db_path)
+    service = RentalService(db)
     menu = build_menu(service)
     print_header()
 
@@ -68,6 +83,7 @@ def main():
             break
         running = handle_choice(choice, menu)
 
+    db.close()
     print("Роботу завершено. До побачення!")
 
 
