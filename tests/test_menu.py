@@ -1,4 +1,4 @@
-"""Тести консольного меню (День 5)."""
+"""Тести консольного меню (День 5, оновлено в День 7)."""
 
 import io
 import unittest
@@ -9,6 +9,8 @@ import main
 from database import Database
 from main import NOT_IMPLEMENTED
 from services import RentalService
+
+NOT_READY_KEYS = ["4", "5", "6", "7", "9"]  # пункти, які ще не реалізовано
 
 
 def run_with_input(*answers):
@@ -27,10 +29,9 @@ class MenuTest(unittest.TestCase):
         output = run_with_input("0")
         self.assertIn("Роботу завершено", output)
 
-    def test_every_item_shows_placeholder(self):
-        keys = list(main.build_menu(RentalService(Database(":memory:"))))
-        output = run_with_input(*keys, "0")
-        self.assertEqual(output.count(NOT_IMPLEMENTED), len(keys))
+    def test_unfinished_items_show_placeholder(self):
+        output = run_with_input(*NOT_READY_KEYS, "0")
+        self.assertEqual(output.count(NOT_IMPLEMENTED), len(NOT_READY_KEYS))
 
     def test_wrong_item(self):
         output = run_with_input("42", "abc", "", "0")
@@ -38,7 +39,7 @@ class MenuTest(unittest.TestCase):
         self.assertIn("Роботу завершено", output)
 
     def test_repeated_choice(self):
-        output = run_with_input("3", "3", "5", "3", "0")
+        output = run_with_input("4", "4", "5", "4", "0")
         self.assertEqual(output.count(NOT_IMPLEMENTED), 4)
 
     def test_end_of_input_does_not_crash(self):
