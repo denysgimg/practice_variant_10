@@ -4,6 +4,12 @@
 (SQL з docs/data-model.md, розділ 9), виконує параметризовані запити
 і перетворює рядки таблиць на об'єкти з models.py і назад.
 
+День 7: таблиці створюються програмно (CREATE TABLE IF NOT EXISTS),
+тому вже існуючий rental.db відкривається повторно без помилок і без
+втрати даних. Додано перегляд прокатів з JOIN (назва гри та ПІБ клієнта
+замість номерів) і підрахунок записів у таблицях. Та сама схема лежить
+у файлі schema.sql.
+
 Тут немає бізнес-правил: «чи можна видати гру» вирішує services.py,
 а «чи правильні дані» перевіряють самі класи (validate).
 """
@@ -15,6 +21,7 @@ from datetime import date
 from models import Client, Fine, Game, Rental, RentalStatus
 
 DEFAULT_PATH = "rental.db"
+TABLES = ("clients", "games", "rentals", "fines")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS clients (
@@ -83,6 +90,18 @@ class Database:
     def create_tables(self):
         self.connection.executescript(SCHEMA)
         self.connection.commit()
+
+    def table_names(self):
+        """Назви таблиць, які є у файлі бази (для перевірки схеми)."""
+        rows = self._query(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+            " AND name NOT LIKE 'sqlite_%' ORDER BY name")
+        return [r["name"] for r in rows]
+
+    def counts(self):
+        """Скільки записів у кожній таблиці: {"games": 3, ...}."""
+        return {t: self._query(f"SELECT COUNT(*) FROM {t}")[0][0]  # t з TABLES
+                for t in TABLES}
 
     def close(self):
         self.connection.close()
@@ -178,11 +197,14 @@ class Database:
     def delete_game(self, game_id):
         self._execute("DELETE FROM games WHERE id = ?", (game_id,))
 
-    def list_games(self, only_active=False):
+    def list_games(self, only_active=False, order_by="title"):
+        if order_by not in ("title", "id"):
+            raise ValueError("Сортування можливе за: id, title")
         sql = "SELECT * FROM games"
         if only_active:
             sql += " WHERE is_active = 1"
-        return [self._row_to_game(r) for r in self._query(sql + " ORDER BY title")]
+        rows = self._query(sql + f" ORDER BY {order_by}")  # order_by перевірено вище
+        return [self._row_to_game(r) for r in rows]
 
     def search_games(self, text="", genre=None, players=None, only_available=False,
                      order_by="title"):
@@ -238,8 +260,10 @@ class Database:
     def delete_client(self, client_id):
         self._execute("DELETE FROM clients WHERE id = ?", (client_id,))
 
-    def list_clients(self):
-        rows = self._query("SELECT * FROM clients ORDER BY full_name")
+    def list_clients(self, order_by="full_name"):
+        if order_by not in ("full_name", "id"):
+            raise ValueError("Сортування можливе за: id, full_name")
+        rows = self._query(f"SELECT * FROM clients ORDER BY {order_by}")
         return [self._row_to_client(r) for r in rows]
 
     # ---------- прокати ----------
@@ -281,6 +305,27 @@ class Database:
         rows = self._query(sql + " ORDER BY issue_date, id", params)
         return [self._row_to_rental(r) for r in rows]
 
+    def rental_details(self, rental_id=None, client_id=None):
+        """Прокати разом з назвою гри і ПІБ клієнта (SELECT з JOIN трьох таблиць).
+
+        Повертає список пар (Rental, назва гри, ПІБ клієнта).
+        """
+        sql = ("SELECT r.*, g.title AS game_title, c.full_name AS client_name"
+               " FROM rentals r"
+               " JOIN games g ON g.id = r.game_id"
+               " JOIN clients c ON c.id = r.client_id"
+               " WHERE 1 = 1")
+        params = []
+        if rental_id is not None:
+            sql += " AND r.id = ?"
+            params.append(rental_id)
+        if client_id is not None:
+            sql += " AND r.client_id = ?"
+            params.append(client_id)
+        rows = self._query(sql + " ORDER BY r.id", params)
+        return [(self._row_to_rental(r), r["game_title"], r["client_name"])
+                for r in rows]
+
     # ---------- штрафи ----------
 
     def add_fine(self, fine):
@@ -310,3 +355,12 @@ class Database:
             sql += " AND f.is_paid = 0"
         rows = self._query(sql + " ORDER BY f.id", params)
         return [self._row_to_fine(r) for r in rows]
+
+
+if __name__ == "__main__":
+    # python database.py: створити (або відкрити наявний) rental.db і показати таблиці
+    db = Database()
+    print(f"База: {db.path}")
+    for name, count in db.counts().items():
+        print(f"  {name}: {count} записів")
+    db.close()
