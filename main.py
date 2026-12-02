@@ -5,13 +5,19 @@
   2. Клієнти: перегляд списку, реєстрація клієнта, клієнт за ID.
   3. Видати гру: новий прокат (INSERT у rentals, зміна games).
   8. Прокати: усі прокати, прокат за ID, історія клієнта (SELECT з JOIN).
+День 8: редагування і видалення (повний CRUD).
+  1. Каталог ігор: 4 редагувати гру, 5 видалити / списати гру.
+  2. Клієнти: 4 редагувати клієнта, 5 видалити клієнта.
+  8. Прокати: 4 змінити строк прокату, 5 анулювати помилкову видачу.
+  Спочатку пошук за ID, при редагуванні Enter залишає старе значення,
+  видалення лише після підтвердження «так».
 Дані зберігаються в SQLite (rental.db) і залишаються після перезапуску.
 Пункти 4–7 і 9 ще заглушки, їх буде зроблено на наступних днях.
 Будь-яке введення можна скасувати: «-» і Enter (або Ctrl+C).
 """
 
 from database import Database
-from models import Client, Game
+from models import Client, Game, RentalStatus
 from services import MAX_DAYS, MIN_DAYS, RentalService
 
 APP_NAME = "Система управління прокатом настільних ігор"
@@ -24,6 +30,11 @@ EMPTY_RENTALS = "Список прокатів порожній. Видайте 
 CANCEL = "-"
 CANCEL_HINT = f"(щоб скасувати, введіть {CANCEL} і Enter)"
 CANCELLED = "Скасовано, нічого не збережено."
+KEEP_HINT = "(Enter: залишити як є, «-»: скасувати)"
+YES = ("так", "т", "yes", "y")
+NO = ("ні", "н", "no", "n")
+NOT_CONFIRMED = "Видалення не підтверджено, дані не змінено."
+NOTHING_CHANGED = "Нічого не змінено."
 
 
 class Cancelled(Exception):
@@ -49,19 +60,29 @@ def read(prompt):
     return text
 
 
-def ask_text(prompt, required=True):
-    """Рядок без пробілів по краях. Обов'язкове поле питає, поки не введуть."""
+def ask_text(prompt, required=True, default=None):
+    """Рядок без пробілів по краях. Обов'язкове поле питає, поки не введуть.
+
+    default: значення, яке повертається на порожній Enter (для редагування).
+    """
     while True:
         value = read(prompt)
+        if not value and default is not None:
+            return default
         if value or not required:
             return value
         print("  Помилка: поле не може бути порожнім.")
 
 
-def ask_int(prompt, low=None, high=None):
-    """Ціле число в межах [low, high]. При помилці питає ще раз."""
+def ask_int(prompt, low=None, high=None, default=None):
+    """Ціле число в межах [low, high]. При помилці питає ще раз.
+
+    default: значення на порожній Enter (якщо воно в межах).
+    """
     while True:
         text = read(prompt)
+        if not text and default is not None:
+            text = str(default)
         try:
             value = int(text)
         except ValueError:
@@ -76,10 +97,12 @@ def ask_int(prompt, low=None, high=None):
         return value
 
 
-def ask_price(prompt):
-    """Додатне число (кома або крапка: 50,5 або 50.5)."""
+def ask_price(prompt, default=None):
+    """Додатне число (кома або крапка: 50,5 або 50.5). default: на порожній Enter."""
     while True:
         text = read(prompt).replace(",", ".")
+        if not text and default is not None:
+            return default
         try:
             value = float(text)
         except ValueError:
@@ -89,6 +112,17 @@ def ask_price(prompt):
             print("  Помилка: ціна має бути більшою за 0.")
             continue
         return round(value, 2)
+
+
+def ask_yes_no(question):
+    """Підтвердження: «так» -> True, «ні» -> False, інше питає ще раз."""
+    while True:
+        answer = read(f"{question} (так/ні): ").casefold()
+        if answer in YES:
+            return True
+        if answer in NO:
+            return False
+        print("  Помилка: введіть «так» або «ні».")
 
 
 def print_list(title, items, empty_message):
@@ -153,11 +187,73 @@ def show_game(service):
     return f"Гра:\n  {game}"
 
 
+def edit_game(service):
+    game_id = ask_int("ID гри для редагування: ", 1)
+    game = service.db.get_game(game_id)  # спочатку знаходимо об'єкт
+    if game is None:
+        return f"Гру з ID {game_id} не знайдено."
+    rented = game.rented_copies()
+    print(f"Гра:\n  {game}")
+    print(f"Нові значення {KEEP_HINT}:")
+    title = ask_text(f"  Назва [{game.title}]: ", default=game.title)
+    genre = ask_text(f"  Жанр [{game.genre}]: ", default=game.genre)
+    min_players = ask_int(f"  Мінімум гравців (1–20) [{game.min_players}]: ", 1, 20,
+                          default=game.min_players)
+    max_players = ask_int(f"  Максимум гравців ({min_players}–20) [{game.max_players}]: ",
+                          min_players, 20, default=max(game.max_players, min_players))
+    age_limit = ask_int(f"  Вік від (0–18) [{game.age_limit}]: ", 0, 18,
+                        default=game.age_limit)
+    price = ask_price(f"  Ціна за день, грн [{game.price_per_day:.2f}]: ",
+                      default=game.price_per_day)
+    low = max(1, rented)  # BR-13: не менше, ніж зараз видано
+    copies = ask_int(f"  Кількість примірників ({low}–50, видано зараз {rented}) "
+                     f"[{game.total_copies}]: ", low, 50, default=game.total_copies)
+    new = (title, genre, min_players, max_players, age_limit, price, copies)
+    old = (game.title, game.genre, game.min_players, game.max_players,
+           game.age_limit, game.price_per_day, game.total_copies)
+    if new == old:
+        return NOTHING_CHANGED
+    try:
+        updated = service.update_game(game_id, *new)  # validate() + UPDATE games
+    except ValueError as error:
+        return f"Помилка: {error}. Зміни не збережено."
+    return f"Зміни збережено.\n  Було:  {game}\n  Стало: {updated}"
+
+
+def delete_game(service):
+    game_id = ask_int("ID гри для видалення: ", 1)
+    game = service.db.get_game(game_id)
+    if game is None:
+        return f"Гру з ID {game_id} не знайдено."
+    print(f"Гра:\n  {game}")
+    try:
+        action = service.game_delete_check(game_id)  # BR-12
+    except ValueError as error:
+        return f"Помилка: {error} (видано {game.rented_copies()} прим.)."
+    if action == "delete":
+        if not ask_yes_no(f"Видалити гру «{game.title}» назавжди?"):
+            return NOT_CONFIRMED
+        service.delete_game(game_id)  # DELETE FROM games
+        return f"Гру «{game.title}» (ID {game_id}) видалено."
+    if not game.is_active:
+        return (f"Гру «{game.title}» уже списано. Видалити не можна: "
+                f"у неї є історія прокатів.")
+    count = service.db.count_rentals(game_id=game_id)
+    print(f"Гру видавали {count} раз(и), тому повністю видалити її не можна "
+          f"(історія прокатів має зберегтися, BR-12).")
+    if not ask_yes_no(f"Списати гру «{game.title}» (більше не видаватиметься)?"):
+        return NOT_CONFIRMED
+    service.deactivate_game(game_id)  # UPDATE games SET is_active = 0
+    return f"Гру списано:\n  {service.db.get_game(game_id)}"
+
+
 def games_menu(service):
     return run_submenu("Каталог ігор", {
         "1": ("Переглянути всі ігри", lambda: list_games(service)),
         "2": ("Додати гру", lambda: add_game(service)),
         "3": ("Знайти гру за ID", lambda: show_game(service)),
+        "4": ("Редагувати гру", lambda: edit_game(service)),
+        "5": ("Видалити або списати гру", lambda: delete_game(service)),
     })
 
 
@@ -191,11 +287,54 @@ def show_client(service):
             f"  прокатів усього: {len(rentals)}, зараз на руках: {active}")
 
 
+def edit_client(service):
+    client_id = ask_int("ID клієнта для редагування: ", 1)
+    client = service.db.get_client(client_id)
+    if client is None:
+        return f"Клієнта з ID {client_id} не знайдено."
+    print(f"Клієнт:\n  {client}")
+    print(f"Нові значення {KEEP_HINT}:")
+    full_name = ask_text(f"  ПІБ [{client.full_name}]: ", default=client.full_name)
+    phone = ask_text(f"  Телефон [{client.phone}]: ", default=client.phone)
+    email = ask_text(f"  Email [{client.email or '—'}] (0: прибрати email): ",
+                     required=False, default=client.email or "")
+    email = None if email in ("", "0") else email
+    if (full_name, phone, email) == (client.full_name, client.phone, client.email):
+        return NOTHING_CHANGED
+    try:
+        updated = service.update_client(client_id, full_name, phone, email)
+    except ValueError as error:
+        return f"Помилка: {error}. Зміни не збережено."
+    return f"Зміни збережено.\n  Було:  {client}\n  Стало: {updated}"
+
+
+def delete_client(service):
+    client_id = ask_int("ID клієнта для видалення: ", 1)
+    client = service.db.get_client(client_id)
+    if client is None:
+        return f"Клієнта з ID {client_id} не знайдено."
+    print(f"Клієнт:\n  {client}")
+    try:
+        history = service.client_delete_check(client_id)  # BR-11
+    except ValueError as error:
+        return f"Помилка: {error}."
+    if history:
+        print(f"Разом з клієнтом буде видалено його історію: "
+              f"{history} завершен. прокат(и) і сплачені штрафи.")
+    if not ask_yes_no(f"Видалити клієнта «{client.full_name}»?"):
+        return NOT_CONFIRMED
+    rentals, fines = service.delete_client(client_id)  # DELETE fines, rentals, clients
+    return (f"Клієнта «{client.full_name}» (ID {client_id}) видалено "
+            f"(прокатів: {rentals}, штрафів: {fines}).")
+
+
 def clients_menu(service):
     return run_submenu("Клієнти", {
         "1": ("Переглянути всіх клієнтів", lambda: list_clients(service)),
         "2": ("Зареєструвати клієнта", lambda: add_client(service)),
         "3": ("Знайти клієнта за ID", lambda: show_client(service)),
+        "4": ("Редагувати клієнта", lambda: edit_client(service)),
+        "5": ("Видалити клієнта", lambda: delete_client(service)),
     })
 
 
@@ -256,11 +395,59 @@ def client_history(service):
                       f"У клієнта «{client.full_name}» ще немає прокатів.")
 
 
+def find_rental(service, prompt):
+    """Пошук прокату за ID перед зміною. Повертає (рядок прокату або None, ID)."""
+    rental_id = ask_int(prompt, 1)
+    rows = service.db.rental_details(rental_id=rental_id)
+    if not rows:
+        return None, rental_id
+    print("Прокат:\n  " + format_rental(*rows[0]))
+    return rows[0], rental_id
+
+
+def change_rental_days(service):
+    row, rental_id = find_rental(service, "ID прокату для зміни строку: ")
+    if row is None:
+        return f"Прокат з ID {rental_id} не знайдено."
+    rental = row[0]
+    days = (rental.due_date - rental.issue_date).days
+    new_days = ask_int(f"Новий строк від дати видачі, днів ({MIN_DAYS}–{MAX_DAYS}) "
+                       f"[{days}]: ", MIN_DAYS, MAX_DAYS, default=days)
+    if new_days == days:
+        return NOTHING_CHANGED
+    try:
+        service.change_rental_days(rental_id, new_days)  # UPDATE rentals
+    except ValueError as error:
+        return f"Помилка: {error}. Зміни не збережено."
+    return "Строк змінено:\n  " + format_rental(
+        *service.db.rental_details(rental_id=rental_id)[0])
+
+
+def cancel_rental(service):
+    row, rental_id = find_rental(service, "ID прокату для анулювання: ")
+    if row is None:
+        return f"Прокат з ID {rental_id} не знайдено."
+    rental, game_title, _ = row
+    if rental.status != RentalStatus.ISSUED:
+        return (f"Помилка: анулювати можна тільки прокат «Видано», "
+                f"а цей «{rental.status}». Дані не змінено.")
+    if not ask_yes_no("Анулювати прокат (помилкова видача) і повернути гру на полицю?"):
+        return NOT_CONFIRMED
+    try:
+        game = service.cancel_rental(rental_id)  # DELETE FROM rentals + UPDATE games
+    except ValueError as error:
+        return f"Помилка: {error}. Дані не змінено."
+    return (f"Прокат {rental_id} анульовано, «{game_title}»: "
+            f"вільно {game.available_copies}/{game.total_copies}.")
+
+
 def rentals_menu(service):
     return run_submenu("Прокати та історія клієнта", {
         "1": ("Переглянути всі прокати", lambda: list_rentals(service)),
         "2": ("Знайти прокат за ID", lambda: show_rental(service)),
         "3": ("Історія клієнта", lambda: client_history(service)),
+        "4": ("Змінити строк прокату", lambda: change_rental_days(service)),
+        "5": ("Анулювати прокат (помилкова видача)", lambda: cancel_rental(service)),
     })
 
 
