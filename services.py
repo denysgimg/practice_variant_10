@@ -5,6 +5,13 @@
 кількох об'єктів одразу (BR-04 – BR-06), а правила одного об'єкта
 перевіряють самі класи (Game.take_copy, Rental.close, Fine.pay ...).
 
+День 8: редагування і видалення з перевіркою правил BR-11 – BR-13:
+  update_game / delete_game / deactivate_game,
+  update_client / delete_client,
+  change_rental_days / cancel_rental.
+Кожен метод спочатку шукає об'єкт за ID (ValueError «не знайдено»),
+потім перевіряє правила і лише тоді змінює базу.
+
 Розрахунок штрафу винесено в окремі класи-стратегії (патерн Strategy).
 """
 
@@ -85,6 +92,125 @@ class RentalService:
         if rental is None:
             raise ValueError(f"Прокат з ID {rental_id} не знайдено")
         return rental
+
+    # --- редагування і видалення (День 8) ---
+
+    def update_game(self, game_id, title, genre, min_players, max_players,
+                    age_limit, price_per_day, total_copies):
+        """FR-04, BR-13. Змінити дані гри. Повертає гру з бази після зміни."""
+        game = self._get_game(game_id)
+        rented = game.rented_copies()
+        if total_copies < rented:  # BR-13
+            raise ValueError(
+                f"Зараз видано {rented} прим., менше примірників зробити не можна")
+        game.title, game.genre = title, genre
+        game.min_players, game.max_players = min_players, max_players
+        game.age_limit, game.price_per_day = age_limit, price_per_day
+        game.total_copies = total_copies
+        game.available_copies = total_copies - rented  # видані лишаються виданими
+        game.validate()
+        self.db.update_game(game)
+        return self.db.get_game(game_id)
+
+    def game_delete_check(self, game_id):
+        """BR-12: що можна зробити з грою. Повертає "delete" або "deactivate".
+
+        ValueError, якщо гру не знайдено або вона зараз у прокаті.
+        """
+        game = self._get_game(game_id)
+        if game.rented_copies() > 0 or self.db.list_rentals(
+                game_id=game_id,
+                statuses=[RentalStatus.ISSUED, RentalStatus.OVERDUE]):
+            raise ValueError("Неможливо видалити: гра зараз у прокаті")
+        if self.db.count_rentals(game_id=game_id) > 0:
+            return "deactivate"  # є історія: тільки списати
+        return "delete"
+
+    def delete_game(self, game_id):
+        """FR-05, BR-12. Видалити гру, яку ніколи не видавали."""
+        if self.game_delete_check(game_id) != "delete":
+            raise ValueError("Неможливо видалити: гру вже видавали, її можна "
+                             "тільки списати (щоб зберегти історію прокатів)")
+        self.db.delete_game(game_id)
+
+    def deactivate_game(self, game_id):
+        """FR-05, BR-12. Списати гру (is_active = 0), історія прокатів лишається."""
+        game = self._get_game(game_id)
+        if not game.is_active:
+            raise ValueError(f"Гру «{game.title}» уже списано")
+        game.deactivate()  # помилка, якщо є видані примірники
+        self.db.update_game(game)
+        return game
+
+    def update_client(self, client_id, full_name, phone, email):
+        """FR-08. Змінити ПІБ, телефон, email. Повертає клієнта з бази."""
+        client = self._get_client(client_id)
+        client.full_name, client.phone, client.email = full_name, phone, email or None
+        client.validate()
+        self.db.update_client(client)  # дубль телефону -> ValueError з БД
+        return self.db.get_client(client_id)
+
+    def client_delete_check(self, client_id):
+        """BR-11. Повертає кількість прокатів клієнта (вони видаляться разом з ним).
+
+        ValueError, якщо клієнта не знайдено, є активні прокати або борг.
+        """
+        self._get_client(client_id)
+        active = self.db.list_rentals(
+            client_id=client_id,
+            statuses=[RentalStatus.ISSUED, RentalStatus.OVERDUE])
+        if active:
+            raise ValueError(
+                f"Неможливо видалити: у клієнта {len(active)} активн. прокат(и)")
+        if self.db.list_fines(client_id=client_id, only_unpaid=True):
+            raise ValueError("Неможливо видалити: у клієнта є несплачені штрафи")
+        return self.db.count_rentals(client_id=client_id)
+
+    def delete_client(self, client_id):
+        """FR-09, BR-11. Видалити клієнта разом із завершеними прокатами і штрафами.
+
+        Повертає (скільки прокатів, скільки штрафів видалено).
+        """
+        self.client_delete_check(client_id)
+        with self.db.transaction():  # fines -> rentals -> clients разом
+            removed = self.db.delete_client_history(client_id)
+            self.db.delete_client(client_id)
+        return removed
+
+    def change_rental_days(self, rental_id, days, today=None):
+        """Змінити строк прокату «Видано»: нова дата повернення і вартість."""
+        if not MIN_DAYS <= days <= MAX_DAYS:  # BR-02
+            raise ValueError(f"Строк прокату від {MIN_DAYS} до {MAX_DAYS} днів")
+        self.check_overdue(today)
+        rental = self._get_rental(rental_id)
+        if rental.status != RentalStatus.ISSUED:
+            raise ValueError(
+                f"Змінити строк можна тільки прокату «{RentalStatus.ISSUED}», "
+                f"а цей «{rental.status}»")
+        game = self._get_game(rental.game_id)
+        rental.due_date = rental.issue_date + timedelta(days=days)  # BR-02
+        rental.cost = round(game.price_per_day * days, 2)          # BR-03
+        self.db.update_rental(rental)
+        self.check_overdue(today)  # якщо новий строк уже минув
+        return self.db.get_rental(rental_id)
+
+    def cancel_rental(self, rental_id, today=None):
+        """Анулювати помилкову видачу: DELETE прокату + примірник назад у games.
+
+        Дозволено тільки для прокату «Видано» (без прострочення і штрафу).
+        """
+        self.check_overdue(today)
+        rental = self._get_rental(rental_id)
+        if rental.status != RentalStatus.ISSUED:
+            raise ValueError(
+                f"Анулювати можна тільки прокат «{RentalStatus.ISSUED}», "
+                f"а цей «{rental.status}»")
+        game = self._get_game(rental.game_id)
+        game.return_copy()
+        with self.db.transaction():  # rentals + games разом
+            self.db.delete_rental(rental_id)
+            self.db.update_game(game)
+        return game
 
     # --- видача ---
 

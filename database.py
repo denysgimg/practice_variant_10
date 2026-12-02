@@ -10,6 +10,12 @@
 замість номерів) і підрахунок записів у таблицях. Та сама схема лежить
 у файлі schema.sql.
 
+День 8: редагування і видалення (UPDATE, DELETE) для ігор, клієнтів,
+прокатів і штрафів. Усі запити параметризовані (знак ?). Методи
+update_* і delete_* повертають кількість змінених рядків (0 = ID не
+знайдено). Якщо видалення порушує зв'язок між таблицями (FOREIGN KEY),
+база його не виконує, а метод кидає ValueError з поясненням.
+
 Тут немає бізнес-правил: «чи можна видати гру» вирішує services.py,
 а «чи правильні дані» перевіряють самі класи (validate).
 """
@@ -185,17 +191,34 @@ class Database:
         return self._row_to_game(rows[0]) if rows else None
 
     def update_game(self, game):
-        self._execute(
+        """UPDATE games: усі поля гри з ID game.id. Повертає кількість рядків."""
+        return self._execute(
             "UPDATE games SET title = ?, genre = ?, min_players = ?, max_players = ?,"
             " age_limit = ?, price_per_day = ?, total_copies = ?,"
             " available_copies = ?, is_active = ? WHERE id = ?",
             (game.title, game.genre, game.min_players, game.max_players,
              game.age_limit, game.price_per_day, game.total_copies,
              game.available_copies, int(game.is_active), game.id),
-        )
+        ).rowcount
 
     def delete_game(self, game_id):
-        self._execute("DELETE FROM games WHERE id = ?", (game_id,))
+        """DELETE FROM games. Гру, на яку посилаються прокати, база не видалить."""
+        try:
+            return self._execute("DELETE FROM games WHERE id = ?", (game_id,)).rowcount
+        except sqlite3.IntegrityError:
+            raise ValueError("Неможливо видалити: у гри є прокати") from None
+
+    def count_rentals(self, client_id=None, game_id=None):
+        """Скільки прокатів (усіх статусів) у клієнта або гри: SELECT COUNT(*)."""
+        sql = "SELECT COUNT(*) FROM rentals WHERE 1 = 1"
+        params = []
+        if client_id is not None:
+            sql += " AND client_id = ?"
+            params.append(client_id)
+        if game_id is not None:
+            sql += " AND game_id = ?"
+            params.append(game_id)
+        return self._query(sql, params)[0][0]
 
     def list_games(self, only_active=False, order_by="title"):
         if order_by not in ("title", "id"):
@@ -249,16 +272,22 @@ class Database:
         return self._row_to_client(rows[0]) if rows else None
 
     def update_client(self, client):
+        """UPDATE clients: ПІБ, телефон, email. Повертає кількість рядків."""
         try:
-            self._execute(
+            return self._execute(
                 "UPDATE clients SET full_name = ?, phone = ?, email = ? WHERE id = ?",
                 (client.full_name, client.phone, client.email, client.id),
-            )
+            ).rowcount
         except sqlite3.IntegrityError:
             raise ValueError("Клієнт з таким телефоном уже існує") from None
 
     def delete_client(self, client_id):
-        self._execute("DELETE FROM clients WHERE id = ?", (client_id,))
+        """DELETE FROM clients. Клієнта, на якого посилаються прокати, база не видалить."""
+        try:
+            return self._execute("DELETE FROM clients WHERE id = ?",
+                                 (client_id,)).rowcount
+        except sqlite3.IntegrityError:
+            raise ValueError("Неможливо видалити: у клієнта є прокати") from None
 
     def list_clients(self, order_by="full_name"):
         if order_by not in ("full_name", "id"):
@@ -284,10 +313,38 @@ class Database:
         return self._row_to_rental(rows[0]) if rows else None
 
     def update_rental(self, rental):
-        self._execute(
-            "UPDATE rentals SET return_date = ?, status = ? WHERE id = ?",
-            (_from_date(rental.return_date), rental.status.name, rental.id),
-        )
+        """UPDATE rentals: строк, вартість, дата повернення, статус.
+
+        Гру і клієнта в прокаті не змінюємо: для цього прокат анулюють
+        і оформлюють новий.
+        """
+        return self._execute(
+            "UPDATE rentals SET due_date = ?, cost = ?, return_date = ?, status = ?"
+            " WHERE id = ?",
+            (_from_date(rental.due_date), rental.cost,
+             _from_date(rental.return_date), rental.status.name, rental.id),
+        ).rowcount
+
+    def delete_rental(self, rental_id):
+        """DELETE FROM rentals. Прокат зі штрафом база не видалить."""
+        try:
+            return self._execute("DELETE FROM rentals WHERE id = ?",
+                                 (rental_id,)).rowcount
+        except sqlite3.IntegrityError:
+            raise ValueError("Неможливо видалити: до прокату нараховано штраф") from None
+
+    def delete_client_history(self, client_id):
+        """DELETE штрафів і прокатів клієнта (спочатку fines, потім rentals).
+
+        Повертає (скільки прокатів, скільки штрафів видалено).
+        Викликати всередині transaction() разом із delete_client.
+        """
+        fines = self._execute(
+            "DELETE FROM fines WHERE rental_id IN"
+            " (SELECT id FROM rentals WHERE client_id = ?)", (client_id,)).rowcount
+        rentals = self._execute("DELETE FROM rentals WHERE client_id = ?",
+                                (client_id,)).rowcount
+        return rentals, fines
 
     def list_rentals(self, client_id=None, game_id=None, statuses=None):
         """Прокати з фільтром за клієнтом, грою і списком статусів."""
@@ -342,8 +399,8 @@ class Database:
         return self._row_to_fine(rows[0]) if rows else None
 
     def update_fine(self, fine):
-        self._execute("UPDATE fines SET is_paid = ? WHERE id = ?",
-                      (int(fine.is_paid), fine.id))
+        return self._execute("UPDATE fines SET is_paid = ? WHERE id = ?",
+                             (int(fine.is_paid), fine.id)).rowcount
 
     def list_fines(self, client_id=None, only_unpaid=False):
         sql = "SELECT f.* FROM fines f JOIN rentals r ON r.id = f.rental_id WHERE 1 = 1"
