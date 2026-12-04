@@ -16,6 +16,10 @@ update_* і delete_* повертають кількість змінених р
 знайдено). Якщо видалення порушує зв'язок між таблицями (FOREIGN KEY),
 база його не виконує, а метод кидає ValueError з поясненням.
 
+День 9: take_game_copy() зменшує available_copies одним UPDATE з умовою
+(гра активна, примірник є). Використовується у видачі гри разом з
+INSERT INTO rentals в одній транзакції.
+
 Тут немає бізнес-правил: «чи можна видати гру» вирішує services.py,
 а «чи правильні дані» перевіряють самі класи (validate).
 """
@@ -199,6 +203,19 @@ class Database:
             (game.title, game.genre, game.min_players, game.max_players,
              game.age_limit, game.price_per_day, game.total_copies,
              game.available_copies, int(game.is_active), game.id),
+        ).rowcount
+
+    def take_game_copy(self, game_id):
+        """Видати один примірник прямо в базі (День 9).
+
+        Умова в WHERE: гра активна і вільний примірник ще є. Якщо умова
+        не виконалась, рядок не змінюється і метод повертає 0, тоді
+        сервіс скасовує всю транзакцію видачі.
+        """
+        return self._execute(
+            "UPDATE games SET available_copies = available_copies - 1"
+            " WHERE id = ? AND is_active = 1 AND available_copies > 0",
+            (game_id,),
         ).rowcount
 
     def delete_game(self, game_id):

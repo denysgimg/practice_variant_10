@@ -12,10 +12,17 @@
 Кожен метод спочатку шукає об'єкт за ID (ValueError «не знайдено»),
 потім перевіряє правила і лише тоді змінює базу.
 
+День 9: основний бізнес-процес «Видача гри» (UC-03) розбито на кроки:
+  check_client_for_issue -> check_game_for_issue -> prepare_issue
+  (перевірки і розрахунок, база не змінюється) -> issue_game
+  (UPDATE games + INSERT rentals в одній транзакції) -> issue_summary.
+Опис: docs/business-process.md.
+
 Розрахунок штрафу винесено в окремі класи-стратегії (патерн Strategy).
 """
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from datetime import date, timedelta
 
 from models import Client, Fine, Game, Rental, RentalStatus
@@ -24,6 +31,32 @@ MIN_DAYS = 1
 MAX_DAYS = 14                 # BR-02
 MAX_ACTIVE_RENTALS = 3        # BR-05
 REGULAR_CLIENT_RETURNS = 5    # повернень вчасно, щоб стати постійним клієнтом
+
+
+# ---------- дані для видачі гри (День 9) ----------
+
+@dataclass
+class IssuePlan:
+    """Що буде оформлено: результат перевірок ДО збереження в базу."""
+
+    client: Client
+    game: Game
+    days: int
+    issue_date: date
+    due_date: date
+    cost: float
+    active_count: int  # скільки активних прокатів у клієнта зараз
+
+
+@dataclass
+class IssueResult:
+    """Що оформлено: дані, перечитані з бази ПІСЛЯ збереження."""
+
+    rental: Rental
+    game_title: str
+    client_name: str
+    game: Game          # з новим available_copies
+    active_count: int   # уже разом з новим прокатом
 
 
 # ---------- стратегії розрахунку штрафу (BR-09) ----------
@@ -212,47 +245,117 @@ class RentalService:
             self.db.update_game(game)
         return game
 
-    # --- видача ---
+    # --- видача: основний бізнес-процес (День 9) ---
 
-    def can_client_rent(self, client_id):
-        """BR-04, BR-05: ValueError з причиною, якщо клієнту не можна видавати."""
-        self._get_client(client_id)
-        active = self.db.list_rentals(
+    def active_rentals(self, client_id):
+        """Прокати клієнта, які ще не закриті («Видано» або «Прострочено»)."""
+        return self.db.list_rentals(
             client_id=client_id,
             statuses=[RentalStatus.ISSUED, RentalStatus.OVERDUE])
+
+    def can_client_rent(self, client_id):
+        """BR-04, BR-05: ValueError з причиною, якщо клієнту не можна видавати.
+
+        Повертає список активних прокатів клієнта (щоб показати «N з 3»).
+        """
+        self._get_client(client_id)
+        active = self.active_rentals(client_id)
         if any(r.status == RentalStatus.OVERDUE for r in active):
-            raise ValueError("Відмова: у клієнта є прострочений прокат")
-        if self.db.list_fines(client_id=client_id, only_unpaid=True):
-            raise ValueError("Відмова: у клієнта є несплачений штраф")
-        if len(active) >= MAX_ACTIVE_RENTALS:
+            raise ValueError("Відмова: у клієнта є прострочений прокат")  # BR-04
+        unpaid = self.db.list_fines(client_id=client_id, only_unpaid=True)
+        if unpaid:  # BR-04
+            total = sum(f.amount for f in unpaid)
+            raise ValueError(f"Відмова: у клієнта є несплачений штраф {total:.2f} грн")
+        if len(active) >= MAX_ACTIVE_RENTALS:  # BR-05
             raise ValueError(
                 f"Відмова: у клієнта вже {MAX_ACTIVE_RENTALS} активні прокати")
+        return active
 
-    def issue_game(self, client_id, game_id, days, issue_date=None):
-        """UC-03. Видати гру клієнту на days днів. Повертає новий Rental."""
-        issue_date = issue_date or date.today()
-        if not MIN_DAYS <= days <= MAX_DAYS:
-            raise ValueError(f"Строк прокату від {MIN_DAYS} до {MAX_DAYS} днів")
-        self.check_overdue(issue_date)  # щоб BR-04 бачило свіжі статуси
-        self.can_client_rent(client_id)
+    def check_client_for_issue(self, client_id, today=None):
+        """Крок 1 видачі (UC-10): клієнт існує і має право на прокат.
+
+        Спершу оновлює прострочення (BR-08), щоб BR-04 бачило свіжі статуси.
+        Повертає (Client, кількість активних прокатів).
+        """
+        self.check_overdue(today or date.today())
+        client = self._get_client(client_id)
+        active = self.can_client_rent(client_id)
+        return client, len(active)
+
+    def check_game_for_issue(self, client_id, game_id):
+        """Крок 2 видачі: гру можна видати саме цьому клієнту.
+
+        BR-01: гра активна і має вільний примірник; BR-06: клієнт не має
+        цієї гри на руках. Повертає Game.
+        """
         game = self._get_game(game_id)
+        if not game.is_active:
+            raise ValueError(f"Гру «{game.title}» списано")
+        if game.available_copies <= 0:
+            raise ValueError(f"Немає вільних примірників гри «{game.title}»")
         same_game = self.db.list_rentals(
             client_id=client_id, game_id=game_id,
             statuses=[RentalStatus.ISSUED, RentalStatus.OVERDUE])
         if same_game:  # BR-06
-            raise ValueError("Клієнт ще не повернув цю гру")
+            raise ValueError(f"Клієнт ще не повернув цю гру («{game.title}»)")
+        return game
 
-        game.take_copy()  # BR-01: помилка, якщо гру списано або немає примірників
-        rental = Rental(
-            game_id=game.id, client_id=client_id,
-            issue_date=issue_date,
-            due_date=issue_date + timedelta(days=days),      # BR-02
-            cost=round(game.price_per_day * days, 2),       # BR-03
+    def prepare_issue(self, client_id, game_id, days, issue_date=None):
+        """Перевірити всі правила і порахувати прокат, НЕ змінюючи базу.
+
+        Повертає IssuePlan: що саме буде оформлено (для підтвердження).
+        ValueError з причиною, якщо порушено бізнес-правило.
+        """
+        issue_date = issue_date or date.today()
+        if not MIN_DAYS <= days <= MAX_DAYS:  # BR-02
+            raise ValueError(f"Строк прокату від {MIN_DAYS} до {MAX_DAYS} днів")
+        client, active_count = self.check_client_for_issue(client_id, issue_date)
+        game = self.check_game_for_issue(client_id, game_id)
+        return IssuePlan(
+            client=client, game=game, days=days, issue_date=issue_date,
+            due_date=issue_date + timedelta(days=days),       # BR-02
+            cost=round(game.price_per_day * days, 2),          # BR-03
+            active_count=active_count,
         )
-        with self.db.transaction():  # rentals + games разом
+
+    def issue_game(self, client_id, game_id, days, issue_date=None):
+        """UC-03. Видати гру клієнту на days днів. Повертає новий Rental.
+
+        Перевірки виконуються ще раз безпосередньо перед збереженням
+        (дані могли змінитися, поки адміністратор підтверджував).
+        Зміни у двох таблицях робляться в ОДНІЙ транзакції:
+          1) UPDATE games: available_copies - 1 (тільки якщо гра активна
+             і примірник ще є: умова прямо в WHERE);
+          2) INSERT INTO rentals: новий прокат зі статусом «Видано».
+        Якщо будь-який крок не вдався, ROLLBACK: база не змінюється.
+        """
+        plan = self.prepare_issue(client_id, game_id, days, issue_date)
+        rental = Rental(
+            game_id=plan.game.id, client_id=plan.client.id,
+            issue_date=plan.issue_date, due_date=plan.due_date, cost=plan.cost,
+        )
+        with self.db.transaction():  # games + rentals разом
+            if self.db.take_game_copy(plan.game.id) != 1:  # BR-01 на рівні БД
+                raise ValueError(
+                    f"Немає вільних примірників гри «{plan.game.title}»")
             self.db.add_rental(rental)
-            self.db.update_game(game)
         return rental
+
+    def issue_summary(self, rental_id):
+        """Результат видачі, прочитаний з бази після збереження.
+
+        Повертає IssueResult: прокат, назва гри, ПІБ, гра з новим залишком
+        примірників і кількість активних прокатів клієнта.
+        """
+        rows = self.db.rental_details(rental_id=rental_id)
+        if not rows:
+            raise ValueError(f"Прокат з ID {rental_id} не знайдено")
+        rental, game_title, client_name = rows[0]
+        return IssueResult(
+            rental=rental, game_title=game_title, client_name=client_name,
+            game=self._get_game(rental.game_id),
+            active_count=len(self.active_rentals(rental.client_id)),
+        )
 
     # --- повернення і штрафи ---
 
