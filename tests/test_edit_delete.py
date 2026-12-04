@@ -248,7 +248,7 @@ class MenuEditDeleteTest(unittest.TestCase):
         self.assertIn(main.EMPTY_GAMES, output)
 
     def test_delete_rented_game_and_client_rejected(self):
-        output = run(*GAME, *CLIENT, "3", "1", "1", "3",
+        output = run(*GAME, *CLIENT, "3", "1", "1", "3", "так",
                      "1", "5", "1", "0", "2", "5", "1", "0")
         self.assertIn("Помилка: Неможливо видалити: гра зараз у прокаті", output)
         self.assertIn("Помилка: Неможливо видалити: у клієнта 1 активн.", output)
@@ -277,7 +277,7 @@ class MenuEditDeleteTest(unittest.TestCase):
         self.assertIn("Клієнта з ID 1 не знайдено", output)
 
     def test_change_days_and_cancel_rental(self):
-        output = run(*GAME, *CLIENT, "3", "1", "1", "3",
+        output = run(*GAME, *CLIENT, "3", "1", "1", "3", "так",
                      "8", "4", "1", "5", "5", "1", "так", "1", "0")
         self.assertIn("Строк змінено:", output)
         self.assertIn("250.00 грн, Видано", output)

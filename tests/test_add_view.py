@@ -82,8 +82,8 @@ class AddAndViewTest(unittest.TestCase):
 
     def test_issue_and_view_rentals(self):
         output = run(*GAME_1, *CLIENT_1, *CLIENT_2,
-                     "3", "1", "1", "3",      # клієнт 1 бере гру 1 на 3 дні
-                     "3", "2", "1", "2",      # клієнт 2 бере гру 1 на 2 дні
+                     "3", "1", "1", "3", "так",  # клієнт 1 бере гру 1 на 3 дні
+                     "3", "2", "1", "2", "так",  # клієнт 2 бере гру 1 на 2 дні
                      "8", "1", "2", "2", "3", "1", "3", "2", "0",
                      "1", "1", "0")
         self.assertIn("Гру видано, ID прокату = 1", output)
@@ -96,11 +96,13 @@ class AddAndViewTest(unittest.TestCase):
         self.assertIn("вільно 0/2, немає в наявності", output)
 
     def test_issue_errors(self):
-        output = run(*GAME_1, *CLIENT_1, "3", "5", "1", "3", "3", "1", "1", "2",
-                     "3", "1", "1", "2")
-        self.assertIn("Клієнта з ID 5 не знайдено", output)
+        output = run(*GAME_1, *CLIENT_1,
+                     "3", "5", "1", "1", "3", "так",   # ID 5 немає: питає ще раз
+                     "3", "1", "1", "-")               # BR-06: питає ще раз, «-»
+        self.assertIn("клієнта з ID 5 не знайдено. Спробуйте ще раз", output)
         self.assertIn("Гру видано", output)
         self.assertIn("Клієнт ще не повернув цю гру", output)  # BR-06
+        self.assertIn(main.CANCELLED, output)
 
     def test_issue_without_data(self):
         output = run("3", *CLIENT_1, "3")
@@ -176,7 +178,7 @@ class ReopenDatabaseTest(unittest.TestCase):
         db.close()
 
     def test_menu_data_after_restart(self):
-        run(*GAME_1, *CLIENT_1, "3", "1", "1", "3", db_path=self.path)
+        run(*GAME_1, *CLIENT_1, "3", "1", "1", "3", "так", db_path=self.path)
         output = run("1", "1", "0", "8", "1", "0", db_path=self.path)
         self.assertIn("ігор: 1, клієнтів: 1, прокатів: 1", output)
         self.assertIn("[1] Діксіт", output)

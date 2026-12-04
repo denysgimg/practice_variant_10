@@ -11,6 +11,10 @@
   8. Прокати: 4 змінити строк прокату, 5 анулювати помилкову видачу.
   Спочатку пошук за ID, при редагуванні Enter залишає старе значення,
   видалення лише після підтвердження «так».
+День 9: основний бізнес-процес «Видати гру» (пункт 3) за сценарієм UC-03:
+  клієнт (перевірка права на прокат) -> гра (наявність, BR-06) -> строк ->
+  розрахунок і підтвердження «так/ні» -> збереження в одній транзакції ->
+  результат, перечитаний з бази (залишок примірників, ліміт клієнта).
 Дані зберігаються в SQLite (rental.db) і залишаються після перезапуску.
 Пункти 4–7 і 9 ще заглушки, їх буде зроблено на наступних днях.
 Будь-яке введення можна скасувати: «-» і Enter (або Ctrl+C).
@@ -18,7 +22,7 @@
 
 from database import Database
 from models import Client, Game, RentalStatus
-from services import MAX_DAYS, MIN_DAYS, RentalService
+from services import MAX_ACTIVE_RENTALS, MAX_DAYS, MIN_DAYS, RentalService
 
 APP_NAME = "Система управління прокатом настільних ігор"
 VARIANT = 10
@@ -35,6 +39,7 @@ YES = ("так", "т", "yes", "y")
 NO = ("ні", "н", "no", "n")
 NOT_CONFIRMED = "Видалення не підтверджено, дані не змінено."
 NOTHING_CHANGED = "Нічого не змінено."
+ISSUE_NOT_CONFIRMED = "Видачу не підтверджено, прокат не оформлено."
 
 
 class Cancelled(Exception):
@@ -348,7 +353,62 @@ def format_rental(rental, game_title, client_name):
             f"повернено: {returned}, {rental.cost:.2f} грн, {rental.status}")
 
 
+def ask_client_for_issue(service):
+    """Крок 1 видачі: ID клієнта. Немає такого ID: питає ще раз (альт. потік 3а).
+
+    Повертає (Client, активних прокатів) або рядок-відмову (3б, 3в).
+    """
+    while True:
+        client_id = ask_int("ID клієнта: ", 1)
+        if service.db.get_client(client_id) is None:
+            print(f"  Помилка: клієнта з ID {client_id} не знайдено. Спробуйте ще раз.")
+            continue
+        try:
+            return service.check_client_for_issue(client_id)  # BR-04, BR-05
+        except ValueError as error:
+            return f"{error}. Прокат не оформлено."
+
+
+def ask_game_for_issue(service, client_id):
+    """Крок 2 видачі: ID гри. Гру не можна видати: причина і питає ще раз (5а, 5б)."""
+    while True:
+        game_id = ask_int("ID гри: ", 1)
+        try:
+            return service.check_game_for_issue(client_id, game_id)  # BR-01, BR-06
+        except ValueError as error:
+            print(f"  Помилка: {error}. Оберіть іншу гру або «-» для скасування.")
+
+
+def format_issue_plan(plan):
+    """Що буде оформлено (показується перед підтвердженням)."""
+    game = plan.game
+    return "\n".join([
+        "Перевірка пройдена, буде оформлено прокат:",
+        f"  Клієнт:  {plan.client.full_name} "
+        f"(активних прокатів зараз: {plan.active_count} з {MAX_ACTIVE_RENTALS})",
+        f"  Гра:     «{game.title}», {game.price_per_day:.2f} грн/день, "
+        f"вільно {game.available_copies}/{game.total_copies}",
+        f"  Строк:   {plan.days} дн., з {plan.issue_date.isoformat()} "
+        f"до {plan.due_date.isoformat()}",
+        f"  До сплати: {game.price_per_day:.2f} × {plan.days} = {plan.cost:.2f} грн",
+    ])
+
+
+def format_issue_result(result):
+    """Результат видачі: дані, перечитані з бази після збереження."""
+    rental, game = result.rental, result.game
+    return "\n".join([
+        f"Гру видано, ID прокату = {rental.id}:",
+        "  " + format_rental(rental, result.game_title, result.client_name),
+        f"  Гра «{game.title}»: вільно {game.available_copies}/{game.total_copies}",
+        f"  У клієнта активних прокатів: {result.active_count} з {MAX_ACTIVE_RENTALS}",
+        f"  Повернути до {rental.due_date.isoformat()}, "
+        f"до сплати {rental.cost:.2f} грн.",
+    ])
+
+
 def issue_game(service):
+    """UC-03 «Видати гру»: основний бізнес-процес (docs/business-process.md)."""
     db = service.db
     clients = db.list_clients(order_by="id")
     games = [g for g in db.list_games(order_by="id") if g.is_available()]
@@ -359,16 +419,27 @@ def issue_game(service):
     print(print_list("Доступні ігри", games, EMPTY_GAMES))
     print(print_list("Клієнти", clients, EMPTY_CLIENTS))
     print(CANCEL_HINT)
-    client_id = ask_int("ID клієнта: ", 1)
-    game_id = ask_int("ID гри: ", 1)
+
+    checked = ask_client_for_issue(service)
+    if isinstance(checked, str):  # відмова: прострочення, штраф, ліміт
+        return checked
+    client, active_count = checked
+    print(f"  Клієнт: {client.full_name}, активних прокатів: "
+          f"{active_count} з {MAX_ACTIVE_RENTALS}. Можна видавати.")
+    game = ask_game_for_issue(service, client.id)
     days = ask_int(f"На скільки днів ({MIN_DAYS}–{MAX_DAYS}): ", MIN_DAYS, MAX_DAYS)
     try:
-        rental = service.issue_game(client_id, game_id, days)  # INSERT INTO rentals
+        plan = service.prepare_issue(client.id, game.id, days)  # база не змінюється
     except ValueError as error:
-        return f"Помилка: {error}."
-    _, game_title, client_name = db.rental_details(rental_id=rental.id)[0]
-    return (f"Гру видано, ID прокату = {rental.id}:\n  "
-            + format_rental(rental, game_title, client_name))
+        return f"Помилка: {error}. Прокат не оформлено."
+    print(format_issue_plan(plan))
+    if not ask_yes_no("Підтвердити видачу?"):
+        return ISSUE_NOT_CONFIRMED
+    try:
+        rental = service.issue_game(client.id, game.id, days)  # UPDATE games + INSERT rentals
+    except ValueError as error:
+        return f"Помилка: {error}. Прокат не оформлено, дані не змінено."
+    return format_issue_result(service.issue_summary(rental.id))
 
 
 def list_rentals(service):
