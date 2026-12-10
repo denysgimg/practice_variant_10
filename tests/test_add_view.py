@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import main
-from database import SCHEMA, TABLES, Database
+from database import RULE_TABLES, SCHEMA, STATE_TRIGGERS, TABLES, Database
 from models import Client, Game
 
 # відповіді на питання форм (див. main.add_game / main.add_client)
@@ -160,7 +160,7 @@ class ReopenDatabaseTest(unittest.TestCase):
 
     def test_tables_created_by_code(self):
         db = Database(self.path)
-        self.assertEqual(db.table_names(), sorted(TABLES))
+        self.assertEqual(db.table_names(), sorted(TABLES + RULE_TABLES))
         db.close()
 
     def test_reopen_keeps_data(self):
@@ -191,6 +191,7 @@ class SchemaFileTest(unittest.TestCase):
         path = Path(__file__).resolve().parent.parent / "schema.sql"
         text = path.read_text(encoding="utf-8")
         self.assertIn(SCHEMA.strip(), text)
+        self.assertIn(STATE_TRIGGERS.strip(), text)
 
 
 if __name__ == "__main__":

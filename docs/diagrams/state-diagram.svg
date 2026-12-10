@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="860" viewBox="0 0 1400 860" font-family="DejaVu Sans, Arial, sans-serif">
+<defs><marker id="arr" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" refX="12" refY="6" orient="auto"><path d="M0,0 L12,6 L0,12 Z" fill="#333"/></marker>
+<marker id="arrR" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" refX="12" refY="6" orient="auto"><path d="M0,0 L12,6 L0,12 Z" fill="#c0392b"/></marker></defs>
+<rect width="1400" height="860" fill="white"/>
+<text x="700" y="38" text-anchor="middle" font-size="22" font-weight="bold" fill="#222">State Machine Diagram: стани прокату (Rental.status)</text>
+<text x="700" y="64" text-anchor="middle" font-size="14" fill="#555">Варіант 10, прокат настільних ігор. Підпис переходу: подія [умова] / дія</text>
+<circle cx="70" cy="380" r="13" fill="#222"/>
+<rect x="250" y="300" width="330" height="160" rx="22" ry="22" fill="#eaf2fb" stroke="#2c5d8f" stroke-width="2"/>
+<text x="415.0" y="328" text-anchor="middle" font-size="18" font-weight="bold" fill="#1d3557">Видано</text>
+<text x="415.0" y="347" text-anchor="middle" font-size="12" fill="#555">ISSUED (початковий стан)</text>
+<line x1="250" y1="356" x2="580" y2="356" stroke="#2c5d8f" stroke-width="1"/>
+<text x="264" y="378" font-size="13" fill="#222">entry / available_copies − 1</text>
+<text x="264" y="397" font-size="13" fill="#222">do / гра в клієнта до due_date</text>
+<text x="264" y="416" font-size="13" fill="#222">зміна строку / нові due_date, cost</text>
+<text x="264" y="435" font-size="13" fill="#222">(внутрішній перехід, стан той самий)</text>
+<rect x="800" y="110" width="330" height="140" rx="22" ry="22" fill="#eaf2fb" stroke="#2c5d8f" stroke-width="2"/>
+<text x="965.0" y="138" text-anchor="middle" font-size="18" font-weight="bold" fill="#1d3557">Прострочено</text>
+<text x="965.0" y="157" text-anchor="middle" font-size="12" fill="#555">OVERDUE</text>
+<line x1="800" y1="166" x2="1130" y2="166" stroke="#2c5d8f" stroke-width="1"/>
+<text x="814" y="188" font-size="13" fill="#222">entry / запис «Прострочення» в operations</text>
+<text x="814" y="207" font-size="13" fill="#222">do / рахувати дні прострочення</text>
+<text x="814" y="226" font-size="13" fill="#222">клієнту не видаються нові ігри (BR-04)</text>
+<rect x="800" y="390" width="330" height="130" rx="22" ry="22" fill="#e8f6ec" stroke="#2e7d4f" stroke-width="2"/>
+<text x="965.0" y="418" text-anchor="middle" font-size="18" font-weight="bold" fill="#1d3557">Повернено</text>
+<text x="965.0" y="437" text-anchor="middle" font-size="12" fill="#555">RETURNED (кінцевий)</text>
+<line x1="800" y1="446" x2="1130" y2="446" stroke="#2e7d4f" stroke-width="1"/>
+<text x="814" y="468" font-size="13" fill="#222">entry / available_copies + 1</text>
+<text x="814" y="487" font-size="13" fill="#222">entry / return_date = дата повернення</text>
+<rect x="800" y="620" width="330" height="130" rx="22" ry="22" fill="#e8f6ec" stroke="#2e7d4f" stroke-width="2"/>
+<text x="965.0" y="648" text-anchor="middle" font-size="18" font-weight="bold" fill="#1d3557">Скасовано</text>
+<text x="965.0" y="667" text-anchor="middle" font-size="12" fill="#555">CANCELLED (кінцевий)</text>
+<line x1="800" y1="676" x2="1130" y2="676" stroke="#2e7d4f" stroke-width="1"/>
+<text x="814" y="698" font-size="13" fill="#222">entry / available_copies + 1</text>
+<text x="814" y="717" font-size="13" fill="#222">entry / повернути клієнту вартість</text>
+<circle cx="1290" cy="560" r="17" fill="white" stroke="#222" stroke-width="2"/><circle cx="1290" cy="560" r="10" fill="#222"/>
+<path d="M83,380 L248,380" fill="none" stroke="#333" stroke-width="1.8" marker-end="url(#arr)"/>
+<text x="40" y="290" text-anchor="start" font-size="13" fill="#222">видача гри</text>
+<text x="40" y="307" text-anchor="start" font-size="13" fill="#222">[немає боргів, гра є,</text>
+<text x="40" y="324" text-anchor="start" font-size="13" fill="#222"> ≤ 3 активних]</text>
+<text x="40" y="341" text-anchor="start" font-size="13" fill="#222">/ INSERT rentals</text>
+<path d="M500,300 C540,190 660,170 798,175" fill="none" stroke="#333" stroke-width="1.8" marker-end="url(#arr)"/>
+<text x="470" y="168" text-anchor="start" font-size="13" fill="#222">строк минув [сьогодні &gt; due_date]</text>
+<text x="470" y="185" text-anchor="start" font-size="13" fill="#222">/ check_overdue()</text>
+<path d="M580,420 L798,445" fill="none" stroke="#333" stroke-width="1.8" marker-end="url(#arr)"/>
+<text x="600" y="385" text-anchor="start" font-size="13" fill="#222">повернення гри [дата ≥ issue_date]</text>
+<text x="600" y="402" text-anchor="start" font-size="13" fill="#222">/ return_game()</text>
+<path d="M965,250 L965,388" fill="none" stroke="#333" stroke-width="1.8" marker-end="url(#arr)"/>
+<text x="975" y="300" text-anchor="start" font-size="13" fill="#222">повернення гри</text>
+<text x="975" y="317" text-anchor="start" font-size="13" fill="#222">/ штраф у fines (BR-09)</text>
+<path d="M520,460 C560,620 680,680 798,685" fill="none" stroke="#333" stroke-width="1.8" marker-end="url(#arr)"/>
+<text x="620" y="555" text-anchor="start" font-size="13" fill="#222">скасування</text>
+<text x="620" y="572" text-anchor="start" font-size="13" fill="#222">[≤ 1 дня після видачі, BR-20]</text>
+<text x="620" y="589" text-anchor="start" font-size="13" fill="#222">/ cancel_rental()</text>
+<path d="M1130,455 C1210,460 1260,500 1278,545" fill="none" stroke="#333" stroke-width="1.8" marker-end="url(#arr)"/>
+<path d="M1130,685 C1210,680 1265,620 1281,577" fill="none" stroke="#333" stroke-width="1.8" marker-end="url(#arr)"/>
+<path d="M800,215 C690,250 640,280 582,330" fill="none" stroke="#c0392b" stroke-width="1.8" marker-end="url(#arrR)" stroke-dasharray="7,5"/>
+<text x="625" y="268" text-anchor="start" font-size="13" fill="#c0392b">✗ Прострочено → Видано</text>
+<rect x="30" y="560" width="420" height="215" rx="8" fill="#fdf2f0" stroke="#c0392b" stroke-width="1.2"/>
+<text x="46" y="586" text-anchor="start" font-size="13" fill="#c0392b">Заборонені переходи (відхиляються):</text>
+<text x="46" y="610" text-anchor="start" font-size="13" fill="#222">• Прострочено → Видано, Прострочено → Скасовано</text>
+<text x="46" y="627" text-anchor="start" font-size="13" fill="#222">• Повернено → будь-який стан (кінцевий)</text>
+<text x="46" y="644" text-anchor="start" font-size="13" fill="#222">• Скасовано → будь-який стан (кінцевий)</text>
+<text x="46" y="661" text-anchor="start" font-size="13" fill="#222">• перехід у той самий стан (повторне повернення)</text>
+<text x="46" y="678" text-anchor="start" font-size="13" fill="#222">Перевірка: Rental.change_status() → InvalidTransition,</text>
+<text x="46" y="695" text-anchor="start" font-size="13" fill="#222">services.check_state_change() → умови BR-08, BR-20,</text>
+<text x="46" y="712" text-anchor="start" font-size="13" fill="#222">SQLite: тригер rentals_status_transition</text>
+<text x="46" y="729" text-anchor="start" font-size="13" fill="#222">за таблицею status_transitions.</text>
+<text x="46" y="746" text-anchor="start" font-size="13" fill="#222">Стан зберігається в rentals.status, історія в operations.</text>
+</svg>

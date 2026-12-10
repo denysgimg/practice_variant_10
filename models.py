@@ -9,6 +9,12 @@ docs/data-model.md). Кожен клас має конструктор __init__,
 і клас Operation: запис історії операцій з прокатом (видача, прострочення,
 повернення, скасування, зміна строку, сплата штрафу), таблиця operations.
 
+День 11: скінченний автомат станів прокату (docs/states.md,
+docs/state-diagram.png). Події RentalEvent, таблиця переходів TRANSITIONS
+(стан + подія -> новий стан), виняток InvalidTransition для заборонених
+переходів. Та сама таблиця переходів зберігається в SQLite
+(status_transitions), і тригер бази не дає записати заборонений перехід.
+
 Класи тут нічого не знають про базу даних: збереженням займається
 database.py, а сценаріями (видача, повернення) services.py.
 """
@@ -35,7 +41,7 @@ def _check_name(value, field_name):
 
 
 class RentalStatus(Enum):
-    """Статус прокату (BR-10)."""
+    """Стан прокату (BR-10, День 11: скінченний автомат, docs/states.md)."""
 
     ISSUED = "Видано"
     OVERDUE = "Прострочено"
@@ -43,26 +49,97 @@ class RentalStatus(Enum):
     CANCELLED = "Скасовано"   # День 10, BR-20
 
     def is_final(self):
-        """Кінцевий статус: прокат завершено, далі змінювати нічого."""
+        """Кінцевий стан: прокат завершено, далі змінювати нічого."""
         return self in (RentalStatus.RETURNED, RentalStatus.CANCELLED)
 
     def can_change_to(self, new):
         """True, якщо перехід self -> new дозволений таблицею переходів."""
         return new in _ALLOWED_TRANSITIONS[self]
 
+    def allowed_targets(self):
+        """Стани, у які можна перейти з поточного (у порядку оголошення)."""
+        return [s for s in RentalStatus if s in _ALLOWED_TRANSITIONS[self]]
+
+    def forbidden_targets(self):
+        """Стани, у які перейти не можна (крім самого себе)."""
+        return [s for s in RentalStatus
+                if s is not self and s not in _ALLOWED_TRANSITIONS[self]]
+
     def __str__(self):
         return self.value
 
 
+INITIAL_STATUS = RentalStatus.ISSUED  # новий прокат завжди «Видано»
+
+
+class RentalEvent(Enum):
+    """Подія, яка змінює стан прокату (підпис стрілки на діаграмі станів)."""
+
+    MARK_OVERDUE = "строк минув"
+    RETURN = "повернення гри"
+    CANCEL = "скасування"
+
+    def __str__(self):
+        return self.value
+
+
+# Таблиця переходів (День 11): (стан, подія) -> новий стан.
 # Видано -> Прострочено / Повернено / Скасовано; Прострочено -> Повернено;
-# Повернено і Скасовано -> нікуди (кінцеві статуси).
-_ALLOWED_TRANSITIONS = {
-    RentalStatus.ISSUED: {RentalStatus.OVERDUE, RentalStatus.RETURNED,
-                          RentalStatus.CANCELLED},
-    RentalStatus.OVERDUE: {RentalStatus.RETURNED},
-    RentalStatus.RETURNED: set(),
-    RentalStatus.CANCELLED: set(),
+# Повернено і Скасовано -> нікуди (кінцеві стани).
+TRANSITIONS = {
+    (RentalStatus.ISSUED, RentalEvent.MARK_OVERDUE): RentalStatus.OVERDUE,
+    (RentalStatus.ISSUED, RentalEvent.RETURN): RentalStatus.RETURNED,
+    (RentalStatus.ISSUED, RentalEvent.CANCEL): RentalStatus.CANCELLED,
+    (RentalStatus.OVERDUE, RentalEvent.RETURN): RentalStatus.RETURNED,
 }
+
+# Кожна подія веде в один і той самий стан
+EVENT_TARGET = {event: target for (_, event), target in TRANSITIONS.items()}
+
+_ALLOWED_TRANSITIONS = {status: set() for status in RentalStatus}
+for (_from, _event), _to in TRANSITIONS.items():
+    _ALLOWED_TRANSITIONS[_from].add(_to)
+
+
+def event_for(old, new):
+    """Подія, яка переводить old -> new, або None, якщо такого переходу немає."""
+    for (state, event), target in TRANSITIONS.items():
+        if state is old and target is new:
+            return event
+    return None
+
+
+# Чому перехід заборонено: пояснення для користувача (docs/states.md, розділ 4)
+FORBIDDEN_REASONS = {
+    (RentalStatus.OVERDUE, RentalStatus.ISSUED):
+        "строк уже минув, продовжити прострочений прокат не можна",
+    (RentalStatus.OVERDUE, RentalStatus.CANCELLED):
+        "прострочений прокат закривається тільки поверненням зі штрафом",
+}
+
+
+def forbidden_reason(old, new, with_allowed=True):
+    """Чому перехід old -> new заборонено (текст для користувача)."""
+    if old is new:
+        return f"прокат уже має стан «{new}»"
+    if old.is_final():
+        return f"«{old}» є кінцевим станом, з нього переходів немає"
+    reason = FORBIDDEN_REASONS.get((old, new), "зворотний перехід заборонено")
+    if not with_allowed:
+        return reason
+    allowed = ", ".join(f"«{s}»" for s in old.allowed_targets())
+    return f"{reason}. Дозволено: {allowed}"
+
+
+class InvalidTransition(ValueError):
+    """Спроба перейти в стан, який заборонено таблицею переходів."""
+
+    def __init__(self, old, new, rental_id=None):
+        self.old = old
+        self.new = new
+        what = f"прокату {rental_id}" if rental_id is not None else "прокату"
+        super().__init__(f"Недопустимий перехід стану {what}: «{old}» → «{new}» "
+                         f"({forbidden_reason(old, new)})")
 
 
 class Game:
@@ -214,12 +291,25 @@ class Rental:
         return max(0, (on_date - self.due_date).days)
 
     def change_status(self, new):
-        """Змінити статус, якщо перехід дозволений (BR-10), інакше ValueError."""
+        """Змінити стан, якщо перехід дозволений (BR-10), інакше InvalidTransition."""
         if not self.status.can_change_to(new):
-            raise ValueError(
-                f"Недопустимий перехід статусу: {self.status} → {new}"
-            )
+            raise InvalidTransition(self.status, new, self.id)
         self.status = new
+
+    def apply(self, event):
+        """Подія автомата станів: новий стан з TRANSITIONS (День 11).
+
+        Якщо для поточного стану такої події немає, InvalidTransition.
+        """
+        new = TRANSITIONS.get((self.status, event))
+        if new is None:
+            raise InvalidTransition(self.status, EVENT_TARGET[event], self.id)
+        self.status = new
+        return new
+
+    def allowed_events(self):
+        """Події, які можна застосувати в поточному стані."""
+        return [e for (s, e) in TRANSITIONS if s is self.status]
 
     def mark_overdue(self, today):
         """BR-08: перевести у «Прострочено», якщо today > due_date.
@@ -227,7 +317,7 @@ class Rental:
         Повертає True, якщо статус змінився.
         """
         if self.status == RentalStatus.ISSUED and today > self.due_date:
-            self.change_status(RentalStatus.OVERDUE)
+            self.apply(RentalEvent.MARK_OVERDUE)
             return True
         return False
 
@@ -235,7 +325,7 @@ class Rental:
         """Повернення гри: дата повернення і статус «Повернено» (BR-07, BR-10)."""
         if return_date < self.issue_date:
             raise ValueError("Дата повернення не може бути раніше дати видачі")
-        self.change_status(RentalStatus.RETURNED)
+        self.apply(RentalEvent.RETURN)
         self.return_date = return_date
 
     def cancel(self):
@@ -243,7 +333,7 @@ class Rental:
 
         Запис прокату НЕ видаляється, щоб лишилась історія.
         """
-        self.change_status(RentalStatus.CANCELLED)
+        self.apply(RentalEvent.CANCEL)
 
     def __str__(self):
         returned = self.return_date.isoformat() if self.return_date else "—"

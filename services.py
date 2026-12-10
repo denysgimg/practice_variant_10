@@ -30,6 +30,13 @@
   прямо в UPDATE (finish_rental, mark_fine_paid).
 Перевірка результатів: docs/business-check.md.
 
+День 11: стани прокату як скінченний автомат (docs/states.md).
+  rental_state: поточний стан, куди можна і куди не можна перейти (з
+  причиною), історія змін стану з таблиці operations.
+  check_state_change -> change_state: перехід у вибраний стан. Спершу
+  таблиця переходів (InvalidTransition), потім бізнес-правила (BR-08,
+  BR-20), і лише тоді звичайна операція: повернення або скасування.
+
 Розрахунок штрафу винесено в окремі класи-стратегії (патерн Strategy).
 """
 
@@ -37,8 +44,9 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import date, timedelta
 
-from models import (Client, Fine, Game, Operation, OperationType, Rental,
-                    RentalStatus)
+from models import (Client, Fine, Game, InvalidTransition, Operation,
+                    OperationType, Rental, RentalStatus, event_for,
+                    forbidden_reason)
 
 MIN_DAYS = 1
 MAX_DAYS = 14                 # BR-02
@@ -100,6 +108,30 @@ class ReturnResult:
     fine: object          # Fine або None
     active_count: int     # активних прокатів клієнта після повернення
     unpaid_total: float   # несплачені штрафи клієнта, грн
+
+
+# ---------- стан прокату (День 11) ----------
+
+@dataclass
+class TransitionOption:
+    """Один можливий перехід з поточного стану."""
+
+    target: RentalStatus
+    allowed: bool   # можна виконати зараз (таблиця переходів + бізнес-правила)
+    reason: str     # як виконати, або чому не можна
+    in_table: bool = True  # False: перехід заборонено таблицею переходів
+
+
+@dataclass
+class RentalState:
+    """Поточний стан прокату, переходи з нього та історія станів."""
+
+    rental: Rental
+    game_title: str
+    client_name: str
+    since: date                 # коли прокат перейшов у поточний стан
+    options: list               # [TransitionOption] для всіх інших станів
+    history: list               # [Operation], де змінювався стан
 
 
 # ---------- стратегії розрахунку штрафу (BR-09) ----------
@@ -585,6 +617,74 @@ class RentalService:
                 status_from=rental.status, status_to=rental.status,
                 amount=fine.amount, note=f"штраф #{fine.id}"))
         return fine
+
+    # --- стани прокату (День 11) ---
+
+    def check_state_change(self, rental_id, target, today=None):
+        """Чи можна зараз перевести прокат у стан target. Повертає Rental.
+
+        1) таблиця переходів (models.TRANSITIONS): InvalidTransition;
+        2) бізнес-правила (умови-guard на діаграмі станів): ValueError.
+        База не змінюється.
+        """
+        today = today or date.today()
+        self.check_overdue(today)  # BR-08: стан має бути актуальним
+        rental = self._get_rental(rental_id)
+        if not rental.status.can_change_to(target):
+            raise InvalidTransition(rental.status, target, rental_id)
+        if target == RentalStatus.OVERDUE:  # [сьогодні > строк], автоматично
+            raise ValueError(
+                f"Стан «{target}» встановлюється автоматично, коли мине строк "
+                f"повернення ({rental.due_date.isoformat()}). Строк ще не минув")
+        if target == RentalStatus.CANCELLED:
+            self.check_rental_for_cancel(rental_id, today)  # BR-20
+        return rental
+
+    def change_state(self, rental_id, target, today=None):
+        """Перевести прокат у стан target через відповідну операцію.
+
+        Повернено: return_game (штраф, якщо прострочено); Скасовано:
+        cancel_rental. Повертає Rental, перечитаний з бази.
+        """
+        today = today or date.today()
+        self.check_state_change(rental_id, target, today)
+        if target == RentalStatus.RETURNED:
+            self.return_game(rental_id, today)
+        elif target == RentalStatus.CANCELLED:
+            self.cancel_rental(rental_id, today)
+        return self.db.get_rental(rental_id)
+
+    def rental_state(self, rental_id, today=None):
+        """Стан прокату: поточний, дозволені й заборонені переходи, історія."""
+        today = today or date.today()
+        self.check_overdue(today)
+        rows = self.db.rental_details(rental_id=rental_id)
+        if not rows:
+            raise ValueError(f"Прокат з ID {rental_id} не знайдено")
+        rental, game_title, client_name = rows[0]
+        history = [op for op, _, _ in self.db.operation_details(rental_id=rental_id)
+                   if op.status_from != op.status_to]
+        since = history[-1].op_date if history else rental.issue_date
+        options = []
+        for target in RentalStatus:
+            if target is rental.status:
+                continue
+            if not rental.status.can_change_to(target):
+                options.append(TransitionOption(
+                    target, False,
+                    forbidden_reason(rental.status, target, with_allowed=False),
+                    in_table=False))
+                continue
+            try:
+                self.check_state_change(rental_id, target, today)
+            except ValueError as error:  # умова (guard) зараз не виконується
+                text = str(error)
+                options.append(TransitionOption(target, False,
+                                                text[0].lower() + text[1:]))
+            else:
+                options.append(TransitionOption(
+                    target, True, f"подія «{event_for(rental.status, target)}»"))
+        return RentalState(rental, game_title, client_name, since, options, history)
 
     def operation_history(self, rental_id=None, client_id=None):
         """Історія операцій з бази: [(Operation, назва гри, ПІБ клієнта)]."""

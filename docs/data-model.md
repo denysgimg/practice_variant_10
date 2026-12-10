@@ -69,7 +69,9 @@
 |---|---|
 | `is_active() -> bool` | `True`, якщо статус «Видано» або «Прострочено» |
 | `days_overdue(on_date) -> int` | кількість днів прострочення на дату (0, якщо не прострочено) |
-| `change_status(new)` | змінює статус тільки якщо перехід дозволений, інакше `ValueError` (BR-10) |
+| `change_status(new)` | змінює статус тільки якщо перехід дозволений, інакше `InvalidTransition` (підклас `ValueError`, BR-10) |
+| `apply(event)` | (День 11) подія автомата станів `RentalEvent`: новий стан з таблиці `TRANSITIONS` або `InvalidTransition` |
+| `allowed_events()` | (День 11) які події можливі в поточному стані |
 | `mark_overdue(today) -> bool` | переводить у «Прострочено», якщо `today > due_date` (BR-08) |
 | `close(return_date)` | ставить дату повернення і статус «Повернено» (BR-07) |
 | `cancel()` | статус «Скасовано» (День 10, BR-20), запис не видаляється |
@@ -92,12 +94,14 @@
 
 | Значення | Текст | Можна перейти в |
 |---|---|---|
-| `ISSUED` | Видано | `OVERDUE`, `RETURNED` |
+| `ISSUED` | Видано | `OVERDUE`, `RETURNED`, `CANCELLED` |
 | `OVERDUE` | Прострочено | `RETURNED` |
 | `RETURNED` | Повернено | нікуди (кінцевий стан) |
 | `CANCELLED` | Скасовано | нікуди (кінцевий стан, День 10) |
 
-`ISSUED` може перейти також у `CANCELLED` (BR-20). Метод `is_final()` повертає `True` для кінцевих статусів.
+`ISSUED` переходить у `CANCELLED` за правилом BR-20. Метод `is_final()` повертає `True` для кінцевих статусів, `allowed_targets()` і `forbidden_targets()` (День 11) повертають списки станів.
+
+**День 11: автомат станів.** Подія `RentalEvent` (`MARK_OVERDUE` «строк минув», `RETURN` «повернення гри», `CANCEL` «скасування»), словник `TRANSITIONS` (стан + подія → новий стан), виняток `InvalidTransition`. Повний опис, State Machine Diagram і заборонені переходи: [states.md](states.md).
 
 ### 2.6. `Operation`: запис історії операцій (День 10)
 
@@ -215,6 +219,20 @@
 | status_to | TEXT | NOT NULL |
 | amount | REAL | NOT NULL, DEFAULT 0 |
 | note | TEXT | NOT NULL, DEFAULT '' |
+
+### `status_transitions` (День 11)
+
+Дозволені переходи станів прокату. Заповнюється з `models.TRANSITIONS` при кожному запуску (`INSERT OR IGNORE`).
+
+| Поле | Тип | Обмеження |
+|---|---|---|
+| from_status | TEXT | NOT NULL, **PK** (разом з to_status) |
+| to_status | TEXT | NOT NULL, **PK** (разом з from_status) |
+| event | TEXT | NOT NULL (`MARK_OVERDUE`, `RETURN`, `CANCEL`) |
+
+Вміст: `ISSUED → OVERDUE`, `ISSUED → RETURNED`, `ISSUED → CANCELLED`, `OVERDUE → RETURNED`.
+
+**Тригери (День 11):** `rentals_initial_status` (новий прокат лише `ISSUED`) і `rentals_status_transition` (`UPDATE status` лише за рядком із `status_transitions`, інакше `RAISE(ABORT)`). SQL: `schema.sql`, опис: [states.md](states.md), розділ 5.
 
 ## 8. Ключі та зв'язки таблиць
 

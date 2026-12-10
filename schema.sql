@@ -2,6 +2,8 @@
 -- Таблиці створюються програмно в database.py (Database.create_tables),
 -- тут той самий SQL для перегляду.
 -- День 10: статус CANCELLED у rentals і таблиця operations (історія операцій).
+-- День 11: таблиця status_transitions (дозволені переходи станів прокату)
+-- і тригери, які не дають записати заборонений перехід.
 CREATE TABLE IF NOT EXISTS clients (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     full_name     TEXT NOT NULL,
@@ -54,3 +56,33 @@ CREATE TABLE IF NOT EXISTS operations (
     amount      REAL NOT NULL DEFAULT 0,
     note        TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS status_transitions (
+    from_status TEXT NOT NULL,
+    to_status   TEXT NOT NULL,
+    event       TEXT NOT NULL,
+    PRIMARY KEY (from_status, to_status)
+);
+
+-- Дозволені переходи (заповнюються з models.TRANSITIONS)
+INSERT OR IGNORE INTO status_transitions (from_status, to_status, event) VALUES
+    ('ISSUED',  'OVERDUE',   'MARK_OVERDUE'),
+    ('ISSUED',  'RETURNED',  'RETURN'),
+    ('ISSUED',  'CANCELLED', 'CANCEL'),
+    ('OVERDUE', 'RETURNED',  'RETURN');
+
+CREATE TRIGGER IF NOT EXISTS rentals_initial_status
+BEFORE INSERT ON rentals
+WHEN NEW.status <> 'ISSUED'
+BEGIN
+    SELECT RAISE(ABORT, 'Недопустимий перехід стану прокату: новий прокат має бути ISSUED');
+END;
+
+CREATE TRIGGER IF NOT EXISTS rentals_status_transition
+BEFORE UPDATE OF status ON rentals
+WHEN NEW.status <> OLD.status AND NOT EXISTS (
+    SELECT 1 FROM status_transitions
+    WHERE from_status = OLD.status AND to_status = NEW.status)
+BEGIN
+    SELECT RAISE(ABORT, 'Недопустимий перехід стану прокату: перехід заборонено');
+END;

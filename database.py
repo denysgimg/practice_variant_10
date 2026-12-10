@@ -27,6 +27,12 @@ UPDATE з умовою на поточний статус: finish_rental, return
 mark_fine_paid. Якщо умова не виконалась (прокат уже закрито, штраф уже
 сплачено), змінюється 0 рядків, і сервіс скасовує транзакцію.
 
+День 11: стан прокату зберігається в rentals.status, а правила переходів
+у новій таблиці status_transitions (заповнюється з models.TRANSITIONS).
+Тригери SQLite перевіряють кожну зміну: новий прокат лише «Видано»,
+UPDATE status лише за дозволеним переходом, інакше RAISE(ABORT). Тобто
+заборонений перехід не пройде навіть повз Python-код (захист у базі).
+
 Тут немає бізнес-правил: «чи можна видати гру» вирішує services.py,
 а «чи правильні дані» перевіряють самі класи (validate).
 """
@@ -35,11 +41,13 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import date
 
-from models import (Client, Fine, Game, Operation, OperationType, Rental,
-                    RentalStatus)
+from models import (INITIAL_STATUS, TRANSITIONS, Client, Fine, Game, Operation,
+                    OperationType, Rental, RentalStatus)
 
 DEFAULT_PATH = "rental.db"
-TABLES = ("clients", "games", "rentals", "fines", "operations")
+TABLES = ("clients", "games", "rentals", "fines", "operations")  # дані
+RULE_TABLES = ("status_transitions",)  # День 11: правила переходів станів
+STATE_ERROR = "Недопустимий перехід стану прокату"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS clients (
@@ -94,6 +102,33 @@ CREATE TABLE IF NOT EXISTS operations (
     amount      REAL NOT NULL DEFAULT 0,
     note        TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS status_transitions (
+    from_status TEXT NOT NULL,
+    to_status   TEXT NOT NULL,
+    event       TEXT NOT NULL,
+    PRIMARY KEY (from_status, to_status)
+);
+"""
+
+# День 11: тригери перевіряють стан прокату в самій базі.
+# Створюються після migrate_rentals_status (перебудова rentals видаляє тригери).
+STATE_TRIGGERS = f"""
+CREATE TRIGGER IF NOT EXISTS rentals_initial_status
+BEFORE INSERT ON rentals
+WHEN NEW.status <> '{INITIAL_STATUS.name}'
+BEGIN
+    SELECT RAISE(ABORT, '{STATE_ERROR}: новий прокат має бути ISSUED');
+END;
+
+CREATE TRIGGER IF NOT EXISTS rentals_status_transition
+BEFORE UPDATE OF status ON rentals
+WHEN NEW.status <> OLD.status AND NOT EXISTS (
+    SELECT 1 FROM status_transitions
+    WHERE from_status = OLD.status AND to_status = NEW.status)
+BEGIN
+    SELECT RAISE(ABORT, '{STATE_ERROR}: перехід заборонено');
+END;
 """
 
 # Таблиця rentals без імені: для оновлення старої бази (див. migrate_rentals_status)
@@ -125,6 +160,31 @@ class Database:
         self.connection.executescript(SCHEMA)
         self.connection.commit()
         self.migrate_rentals_status()
+        self.create_state_rules()
+
+    def create_state_rules(self):
+        """День 11: таблиця дозволених переходів і тригери перевірки стану.
+
+        Таблиця заповнюється з models.TRANSITIONS (одне джерело правил),
+        INSERT OR IGNORE: повторний запуск нічого не дублює.
+        """
+        self.connection.executemany(
+            "INSERT OR IGNORE INTO status_transitions"
+            " (from_status, to_status, event) VALUES (?, ?, ?)",
+            [(old.name, new.name, event.name)
+             for (old, event), new in TRANSITIONS.items()])
+        self.connection.executescript(STATE_TRIGGERS)
+        self.connection.commit()
+
+    def allowed_transitions(self, from_status=None):
+        """Дозволені переходи з таблиці status_transitions: [(з, у, подія)]."""
+        sql = "SELECT from_status, to_status, event FROM status_transitions"
+        params = ()
+        if from_status is not None:
+            sql += " WHERE from_status = ?"
+            params = (from_status.name,)
+        return [(RentalStatus[r[0]], RentalStatus[r[1]], r[2])
+                for r in self._query(sql + " ORDER BY rowid", params)]
 
     def migrate_rentals_status(self):
         """День 10: додати статус CANCELLED у CHECK таблиці rentals старої бази.
@@ -178,7 +238,12 @@ class Database:
             self._in_transaction = False
 
     def _execute(self, sql, params=()):
-        cursor = self.connection.execute(sql, params)
+        try:
+            cursor = self.connection.execute(sql, params)
+        except sqlite3.IntegrityError as error:
+            if STATE_ERROR in str(error):  # тригер стану (День 11)
+                raise ValueError(f"База даних відхилила зміну: {error}") from None
+            raise
         if not self._in_transaction:
             self.connection.commit()
         return cursor

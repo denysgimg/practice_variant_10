@@ -22,6 +22,11 @@
   6. Сплатити штраф: список несплачених -> ID -> підтвердження.
   8. Прокати: 5 скасувати прокат (BR-20, статус «Скасовано» замість
      видалення), 6 історія операцій (таблиця operations).
+День 11: стани прокату (скінченний автомат, docs/states.md).
+  8. Прокати: 7 стан прокату: поточний стан, дозволені й заборонені
+     переходи з причиною, історія змін стану. Можна спробувати перевести
+     прокат в інший стан: заборонений перехід відхиляється, дозволений
+     виконується звичайною операцією (повернення або скасування).
 Дані зберігаються в SQLite (rental.db) і залишаються після перезапуску.
 Пункти 5, 7 і 9 ще заглушки, їх буде зроблено на наступних днях.
 Будь-яке введення можна скасувати: «-» і Enter (або Ctrl+C).
@@ -54,6 +59,8 @@ RETURN_NOT_CONFIRMED = "Повернення не підтверджено, да
 NO_ACTIVE_RENTALS = "Немає виданих ігор, повертати нічого."
 NO_UNPAID_FINES = "Несплачених штрафів немає."
 EMPTY_OPERATIONS = "Історія операцій порожня."
+STATE_NOT_CHANGED = "Стан не змінено."
+STATES = list(RentalStatus)  # номер у меню вибору стану: 1..4
 
 
 class Cancelled(Exception):
@@ -698,6 +705,84 @@ def operations_history(service):
                       EMPTY_OPERATIONS)
 
 
+# ---------- стани прокату (День 11) ----------
+
+def format_rental_state(state):
+    """Картка стану: поточний стан, переходи з нього, історія змін стану."""
+    rental = state.rental
+    kind = "кінцевий" if rental.status.is_final() else "активний"
+    lines = [
+        f"Прокат #{rental.id}: «{state.game_title}» → {state.client_name}",
+        f"  Поточний стан: «{rental.status}» (з {state.since.isoformat()}), {kind}",
+        "  Переходи з цього стану:",
+    ]
+    if rental.status.is_final():
+        lines.append("    немає: кінцевий стан, будь-яка зміна буде відхилена")
+    for option in [] if rental.status.is_final() else state.options:
+        if option.allowed:
+            mark = "+ дозволено "
+        elif option.in_table:
+            mark = "~ не зараз  "  # перехід є, але умова ще не виконана
+        else:
+            mark = "- заборонено"
+        lines.append(f"    {mark} → «{option.target}»: {option.reason}")
+    lines.append("  Історія станів:")
+    for op in state.history:
+        before = f"«{op.status_from}»" if op.status_from else "початок"
+        lines.append(f"    {op.op_date.isoformat()}  {before} → «{op.status_to}» "
+                     f"({op.op_type})")
+    return "\n".join(lines)
+
+
+def ask_state(prompt):
+    """Номер стану зі списку STATES. Enter: None (нічого не змінювати)."""
+    choices = ", ".join(f"{i}. {s}" for i, s in enumerate(STATES, 1))
+    print(f"Стани: {choices}")
+    while True:
+        text = read(prompt)
+        if not text:
+            return None
+        if text.isdigit() and 1 <= int(text) <= len(STATES):
+            return STATES[int(text) - 1]
+        print(f"  Помилка: введіть номер стану від 1 до {len(STATES)} або Enter.")
+
+
+def rental_state(service):
+    """Стан прокату і перевірка переходу в інший стан (День 11)."""
+    today = date.today()
+    rental_id = ask_int("ID прокату: ", 1)
+    try:
+        state = service.rental_state(rental_id, today)
+    except ValueError as error:
+        return f"{error}."
+    print(format_rental_state(state))
+    print(CANCEL_HINT)
+    target = ask_state("Перевести в стан (номер, Enter: нічого не змінювати): ")
+    if target is None:
+        return STATE_NOT_CHANGED
+    try:
+        service.check_state_change(rental_id, target, today)  # таблиця + правила
+    except ValueError as error:
+        return f"Помилка: {error}. {STATE_NOT_CHANGED}"
+
+    if target == RentalStatus.RETURNED:
+        print(format_return_plan(service.prepare_return(rental_id, today)))
+        if not ask_yes_no("Підтвердити повернення?"):
+            return RETURN_NOT_CONFIRMED
+    elif not ask_yes_no(f"Скасувати прокат (помилкова видача), повернути гру на "
+                        f"полицю і {state.rental.cost:.2f} грн клієнту?"):
+        return "Скасування не підтверджено, дані не змінено."
+    old = state.rental.status
+    try:
+        rental = service.change_state(rental_id, target, today)
+    except ValueError as error:
+        return f"Помилка: {error}. {STATE_NOT_CHANGED}"
+    text = f"Стан прокату {rental_id} змінено: «{old}» → «{rental.status}»."
+    if target == RentalStatus.RETURNED:
+        text = format_return_result(service.return_summary(rental_id)) + "\n" + text
+    return text + " Збережено в базі (rentals.status, історія: Прокати → 6)."
+
+
 def rentals_menu(service):
     return run_submenu("Прокати та історія клієнта", {
         "1": ("Переглянути всі прокати", lambda: list_rentals(service)),
@@ -706,6 +791,7 @@ def rentals_menu(service):
         "4": ("Змінити строк прокату", lambda: change_rental_days(service)),
         "5": ("Скасувати прокат (помилкова видача)", lambda: cancel_rental(service)),
         "6": ("Історія операцій", lambda: operations_history(service)),
+        "7": ("Стан прокату і переходи", lambda: rental_state(service)),
     })
 
 
