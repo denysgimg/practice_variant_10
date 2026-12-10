@@ -171,7 +171,8 @@ class ReopenDatabaseTest(unittest.TestCase):
 
         db = Database(self.path)  # повторне відкриття: CREATE TABLE IF NOT EXISTS
         self.assertEqual(db.counts(), {"clients": 1, "games": 1,
-                                       "rentals": 0, "fines": 0})
+                                       "rentals": 0, "fines": 0,
+                                       "operations": 0})
         self.assertEqual(db.get_game(1).title, "Діксіт")
         game = db.add_game(Game("Каркасон", "Стратегія", 2, 5, 7, 45.0, 1))
         self.assertEqual(game.id, 2)  # ID продовжуються, а не починаються з 1

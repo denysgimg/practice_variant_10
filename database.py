@@ -20,6 +20,13 @@ update_* і delete_* повертають кількість змінених р
 (гра активна, примірник є). Використовується у видачі гри разом з
 INSERT INTO rentals в одній транзакції.
 
+День 10: статус CANCELLED у rentals і нова таблиця operations (історія
+операцій з прокатом). Стара база rental.db оновлюється автоматично
+(migrate_rentals_status). Для завершення прокату додано «захищені»
+UPDATE з умовою на поточний статус: finish_rental, return_game_copy,
+mark_fine_paid. Якщо умова не виконалась (прокат уже закрито, штраф уже
+сплачено), змінюється 0 рядків, і сервіс скасовує транзакцію.
+
 Тут немає бізнес-правил: «чи можна видати гру» вирішує services.py,
 а «чи правильні дані» перевіряють самі класи (validate).
 """
@@ -28,10 +35,11 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import date
 
-from models import Client, Fine, Game, Rental, RentalStatus
+from models import (Client, Fine, Game, Operation, OperationType, Rental,
+                    RentalStatus)
 
 DEFAULT_PATH = "rental.db"
-TABLES = ("clients", "games", "rentals", "fines")
+TABLES = ("clients", "games", "rentals", "fines", "operations")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS clients (
@@ -63,7 +71,8 @@ CREATE TABLE IF NOT EXISTS rentals (
     due_date    TEXT NOT NULL,
     return_date TEXT,
     cost        REAL NOT NULL,
-    status      TEXT NOT NULL CHECK (status IN ('ISSUED', 'OVERDUE', 'RETURNED'))
+    status      TEXT NOT NULL
+                CHECK (status IN ('ISSUED', 'OVERDUE', 'RETURNED', 'CANCELLED'))
 );
 
 CREATE TABLE IF NOT EXISTS fines (
@@ -73,7 +82,22 @@ CREATE TABLE IF NOT EXISTS fines (
     amount       REAL    NOT NULL CHECK (amount > 0),
     is_paid      INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS operations (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    rental_id   INTEGER NOT NULL REFERENCES rentals(id),
+    op_type     TEXT NOT NULL CHECK (op_type IN
+                ('ISSUE', 'OVERDUE', 'RETURN', 'CANCEL', 'EXTEND', 'FINE_PAID')),
+    op_date     TEXT NOT NULL,
+    status_from TEXT,
+    status_to   TEXT NOT NULL,
+    amount      REAL NOT NULL DEFAULT 0,
+    note        TEXT NOT NULL DEFAULT ''
+);
 """
+
+# Таблиця rentals без імені: для оновлення старої бази (див. migrate_rentals_status)
+_RENTALS_COLUMNS = SCHEMA.split("CREATE TABLE IF NOT EXISTS rentals")[1].split(";")[0]
 
 
 def _to_date(text):
@@ -100,6 +124,30 @@ class Database:
     def create_tables(self):
         self.connection.executescript(SCHEMA)
         self.connection.commit()
+        self.migrate_rentals_status()
+
+    def migrate_rentals_status(self):
+        """День 10: додати статус CANCELLED у CHECK таблиці rentals старої бази.
+
+        SQLite не вміє змінювати CHECK, тому таблицю перебудовуємо:
+        нова таблиця -> копія всіх рядків -> стара видаляється -> нова
+        перейменовується. Дані й ID прокатів зберігаються.
+        Повертає True, якщо базу оновлено.
+        """
+        sql = self._query("SELECT sql FROM sqlite_master WHERE name = 'rentals'")[0][0]
+        if "CANCELLED" in sql:
+            return False
+        self.connection.executescript(f"""
+            PRAGMA foreign_keys = OFF;
+            BEGIN;
+            CREATE TABLE rentals_new {_RENTALS_COLUMNS};
+            INSERT INTO rentals_new SELECT * FROM rentals;
+            DROP TABLE rentals;
+            ALTER TABLE rentals_new RENAME TO rentals;
+            COMMIT;
+            PRAGMA foreign_keys = ON;
+        """)
+        return True
 
     def table_names(self):
         """Назви таблиць, які є у файлі бази (для перевірки схеми)."""
@@ -169,6 +217,18 @@ class Database:
         )
 
     @staticmethod
+    def _row_to_operation(row):
+        return Operation(
+            id=row["id"], rental_id=row["rental_id"],
+            op_type=OperationType[row["op_type"]],
+            op_date=_to_date(row["op_date"]),
+            status_from=(RentalStatus[row["status_from"]]
+                         if row["status_from"] else None),
+            status_to=RentalStatus[row["status_to"]],
+            amount=row["amount"], note=row["note"],
+        )
+
+    @staticmethod
     def _row_to_fine(row):
         return Fine(
             id=row["id"], rental_id=row["rental_id"],
@@ -215,6 +275,18 @@ class Database:
         return self._execute(
             "UPDATE games SET available_copies = available_copies - 1"
             " WHERE id = ? AND is_active = 1 AND available_copies > 0",
+            (game_id,),
+        ).rowcount
+
+    def return_game_copy(self, game_id):
+        """Повернути один примірник на полицю прямо в базі (День 10).
+
+        Умова в WHERE: вільних примірників менше, ніж усього. Повертає 0,
+        якщо всі примірники вже на місці (повернення зайвого примірника).
+        """
+        return self._execute(
+            "UPDATE games SET available_copies = available_copies + 1"
+            " WHERE id = ? AND available_copies < total_copies",
             (game_id,),
         ).rowcount
 
@@ -342,9 +414,25 @@ class Database:
              _from_date(rental.return_date), rental.status.name, rental.id),
         ).rowcount
 
+    def finish_rental(self, rental, allowed_from):
+        """Завершити прокат (повернення або скасування), День 10.
+
+        UPDATE зі статусом і датою повернення з rental, але тільки якщо
+        в базі прокат ще має один зі статусів allowed_from. Повертає 0,
+        якщо прокат уже завершено (захист від повторного завершення).
+        """
+        marks = ", ".join("?" * len(allowed_from))
+        return self._execute(
+            "UPDATE rentals SET return_date = ?, status = ?"
+            f" WHERE id = ? AND status IN ({marks})",
+            (_from_date(rental.return_date), rental.status.name, rental.id,
+             *[s.name for s in allowed_from]),
+        ).rowcount
+
     def delete_rental(self, rental_id):
-        """DELETE FROM rentals. Прокат зі штрафом база не видалить."""
+        """DELETE FROM rentals (з історією операцій). Прокат зі штрафом база не видалить."""
         try:
+            self._execute("DELETE FROM operations WHERE rental_id = ?", (rental_id,))
             return self._execute("DELETE FROM rentals WHERE id = ?",
                                  (rental_id,)).rowcount
         except sqlite3.IntegrityError:
@@ -356,6 +444,9 @@ class Database:
         Повертає (скільки прокатів, скільки штрафів видалено).
         Викликати всередині transaction() разом із delete_client.
         """
+        self._execute(
+            "DELETE FROM operations WHERE rental_id IN"
+            " (SELECT id FROM rentals WHERE client_id = ?)", (client_id,))
         fines = self._execute(
             "DELETE FROM fines WHERE rental_id IN"
             " (SELECT id FROM rentals WHERE client_id = ?)", (client_id,)).rowcount
@@ -419,6 +510,15 @@ class Database:
         return self._execute("UPDATE fines SET is_paid = ? WHERE id = ?",
                              (int(fine.is_paid), fine.id)).rowcount
 
+    def mark_fine_paid(self, fine_id):
+        """Сплатити штраф, тільки якщо він ще не сплачений (0 = уже сплачено)."""
+        return self._execute("UPDATE fines SET is_paid = 1 WHERE id = ? AND is_paid = 0",
+                             (fine_id,)).rowcount
+
+    def get_fine_by_rental(self, rental_id):
+        rows = self._query("SELECT * FROM fines WHERE rental_id = ?", (rental_id,))
+        return self._row_to_fine(rows[0]) if rows else None
+
     def list_fines(self, client_id=None, only_unpaid=False):
         sql = "SELECT f.* FROM fines f JOIN rentals r ON r.id = f.rental_id WHERE 1 = 1"
         params = []
@@ -429,6 +529,51 @@ class Database:
             sql += " AND f.is_paid = 0"
         rows = self._query(sql + " ORDER BY f.id", params)
         return [self._row_to_fine(r) for r in rows]
+
+    # ---------- історія операцій (День 10) ----------
+
+    def add_operation(self, operation):
+        cursor = self._execute(
+            "INSERT INTO operations (rental_id, op_type, op_date, status_from,"
+            " status_to, amount, note) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (operation.rental_id, operation.op_type.name,
+             _from_date(operation.op_date),
+             operation.status_from.name if operation.status_from else None,
+             operation.status_to.name, operation.amount, operation.note),
+        )
+        operation.id = cursor.lastrowid
+        return operation
+
+    def list_operations(self, rental_id=None):
+        sql = "SELECT * FROM operations WHERE 1 = 1"
+        params = []
+        if rental_id is not None:
+            sql += " AND rental_id = ?"
+            params.append(rental_id)
+        rows = self._query(sql + " ORDER BY id", params)
+        return [self._row_to_operation(r) for r in rows]
+
+    def operation_details(self, rental_id=None, client_id=None):
+        """Історія операцій з назвою гри і ПІБ клієнта (JOIN чотирьох таблиць).
+
+        Повертає список трійок (Operation, назва гри, ПІБ клієнта).
+        """
+        sql = ("SELECT o.*, g.title AS game_title, c.full_name AS client_name"
+               " FROM operations o"
+               " JOIN rentals r ON r.id = o.rental_id"
+               " JOIN games g ON g.id = r.game_id"
+               " JOIN clients c ON c.id = r.client_id"
+               " WHERE 1 = 1")
+        params = []
+        if rental_id is not None:
+            sql += " AND o.rental_id = ?"
+            params.append(rental_id)
+        if client_id is not None:
+            sql += " AND r.client_id = ?"
+            params.append(client_id)
+        rows = self._query(sql + " ORDER BY o.id", params)
+        return [(self._row_to_operation(r), r["game_title"], r["client_name"])
+                for r in rows]
 
 
 if __name__ == "__main__":

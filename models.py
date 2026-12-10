@@ -5,6 +5,10 @@ docs/data-model.md). Кожен клас має конструктор __init__,
 з діаграми, метод __str__ для виведення в консоль і методи поведінки,
 які перевіряють бізнес-правила (BR-xx з docs/requirements.md).
 
+День 10: статус «Скасовано» (CANCELLED, BR-20), метод Rental.cancel()
+і клас Operation: запис історії операцій з прокатом (видача, прострочення,
+повернення, скасування, зміна строку, сплата штрафу), таблиця operations.
+
 Класи тут нічого не знають про базу даних: збереженням займається
 database.py, а сценаріями (видача, повернення) services.py.
 """
@@ -36,6 +40,11 @@ class RentalStatus(Enum):
     ISSUED = "Видано"
     OVERDUE = "Прострочено"
     RETURNED = "Повернено"
+    CANCELLED = "Скасовано"   # День 10, BR-20
+
+    def is_final(self):
+        """Кінцевий статус: прокат завершено, далі змінювати нічого."""
+        return self in (RentalStatus.RETURNED, RentalStatus.CANCELLED)
 
     def can_change_to(self, new):
         """True, якщо перехід self -> new дозволений таблицею переходів."""
@@ -45,11 +54,14 @@ class RentalStatus(Enum):
         return self.value
 
 
-# Видано -> Прострочено / Повернено; Прострочено -> Повернено; Повернено -> нікуди.
+# Видано -> Прострочено / Повернено / Скасовано; Прострочено -> Повернено;
+# Повернено і Скасовано -> нікуди (кінцеві статуси).
 _ALLOWED_TRANSITIONS = {
-    RentalStatus.ISSUED: {RentalStatus.OVERDUE, RentalStatus.RETURNED},
+    RentalStatus.ISSUED: {RentalStatus.OVERDUE, RentalStatus.RETURNED,
+                          RentalStatus.CANCELLED},
     RentalStatus.OVERDUE: {RentalStatus.RETURNED},
     RentalStatus.RETURNED: set(),
+    RentalStatus.CANCELLED: set(),
 }
 
 
@@ -226,6 +238,13 @@ class Rental:
         self.change_status(RentalStatus.RETURNED)
         self.return_date = return_date
 
+    def cancel(self):
+        """Скасування помилкової видачі: статус «Скасовано» (BR-20, BR-10).
+
+        Запис прокату НЕ видаляється, щоб лишилась історія.
+        """
+        self.change_status(RentalStatus.CANCELLED)
+
     def __str__(self):
         returned = self.return_date.isoformat() if self.return_date else "—"
         return (
@@ -267,3 +286,42 @@ class Fine:
 
     def __repr__(self):
         return f"Fine(id={self.id!r}, amount={self.amount!r}, is_paid={self.is_paid!r})"
+
+
+class OperationType(Enum):
+    """Вид операції в історії (таблиця operations, День 10)."""
+
+    ISSUE = "Видача"
+    OVERDUE = "Прострочення"
+    RETURN = "Повернення"
+    CANCEL = "Скасування"
+    EXTEND = "Зміна строку"
+    FINE_PAID = "Сплата штрафу"
+
+    def __str__(self):
+        return self.value
+
+
+class Operation:
+    """Один запис історії: що сталося з прокатом, коли і як змінився статус."""
+
+    def __init__(self, rental_id, op_type, op_date, status_to, status_from=None,
+                 amount=0.0, note="", id=None):
+        self.id = id
+        self.rental_id = rental_id
+        self.op_type = op_type          # OperationType
+        self.op_date = op_date          # date
+        self.status_from = status_from  # RentalStatus або None (для видачі)
+        self.status_to = status_to      # RentalStatus
+        self.amount = amount            # гроші операції, грн (0, якщо немає)
+        self.note = note
+
+    def __str__(self):
+        before = self.status_from or "—"
+        money = f", {self.amount:.2f} грн" if self.amount else ""
+        note = f" ({self.note})" if self.note else ""
+        return (f"[{self.id}] {self.op_date.isoformat()} прокат #{self.rental_id}: "
+                f"{self.op_type}, {before} → {self.status_to}{money}{note}")
+
+    def __repr__(self):
+        return f"Operation(id={self.id!r}, op_type={self.op_type.name})"

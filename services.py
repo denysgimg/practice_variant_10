@@ -18,6 +18,18 @@
   (UPDATE games + INSERT rentals в одній транзакції) -> issue_summary.
 Опис: docs/business-process.md.
 
+День 10: завершення бізнес-процесу і контроль результатів.
+  Повернення (UC-04): check_rental_for_return -> prepare_return (план:
+  прострочення і штраф, база не змінюється) -> return_game (rentals +
+  games + fines + operations в одній транзакції) -> return_summary.
+  Скасування помилкової видачі за правилом BR-20: cancel_rental
+  (статус «Скасовано», запис прокату лишається).
+  Сплата штрафу: pay_fine. Кожна зміна прокату пишеться в таблицю
+  operations (історія операцій) у тій самій транзакції.
+  Повторне завершення неможливе: перевірка в сервісі + умова на статус
+  прямо в UPDATE (finish_rental, mark_fine_paid).
+Перевірка результатів: docs/business-check.md.
+
 Розрахунок штрафу винесено в окремі класи-стратегії (патерн Strategy).
 """
 
@@ -25,12 +37,15 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import date, timedelta
 
-from models import Client, Fine, Game, Rental, RentalStatus
+from models import (Client, Fine, Game, Operation, OperationType, Rental,
+                    RentalStatus)
 
 MIN_DAYS = 1
 MAX_DAYS = 14                 # BR-02
 MAX_ACTIVE_RENTALS = 3        # BR-05
 REGULAR_CLIENT_RETURNS = 5    # повернень вчасно, щоб стати постійним клієнтом
+CANCEL_PERIOD_DAYS = 1        # BR-20: скасувати можна в день видачі або наступного дня
+ACTIVE = (RentalStatus.ISSUED, RentalStatus.OVERDUE)  # прокат ще не завершено
 
 
 # ---------- дані для видачі гри (День 9) ----------
@@ -59,6 +74,34 @@ class IssueResult:
     active_count: int   # уже разом з новим прокатом
 
 
+# ---------- дані для повернення гри (День 10) ----------
+
+@dataclass
+class ReturnPlan:
+    """Що буде оформлено при поверненні: результат перевірок ДО збереження."""
+
+    rental: Rental
+    game: Game
+    client: Client
+    return_date: date
+    days_overdue: int
+    fine_amount: float   # 0, якщо повернено вчасно
+    tariff: str          # назва тарифу штрафу
+
+
+@dataclass
+class ReturnResult:
+    """Що оформлено: дані, перечитані з бази ПІСЛЯ повернення."""
+
+    rental: Rental
+    game_title: str
+    client_name: str
+    game: Game            # з новим available_copies
+    fine: object          # Fine або None
+    active_count: int     # активних прокатів клієнта після повернення
+    unpaid_total: float   # несплачені штрафи клієнта, грн
+
+
 # ---------- стратегії розрахунку штрафу (BR-09) ----------
 
 class FineStrategy(ABC):
@@ -73,6 +116,7 @@ class StandardFineStrategy(FineStrategy):
     """Стандартний тариф: днів × 50% ціни за день."""
 
     RATE = 0.5
+    NAME = "стандартний, 50% ціни за день"
 
     def calculate(self, price_per_day, days_overdue):
         return round(days_overdue * price_per_day * self.RATE, 2)
@@ -82,6 +126,7 @@ class RegularClientFineStrategy(FineStrategy):
     """Пільговий тариф для постійних клієнтів: днів × 25% ціни за день."""
 
     RATE = 0.25
+    NAME = "пільговий для постійного клієнта, 25% ціни за день"
 
     def calculate(self, price_per_day, days_overdue):
         return round(days_overdue * price_per_day * self.RATE, 2)
@@ -221,29 +266,69 @@ class RentalService:
                 f"Змінити строк можна тільки прокату «{RentalStatus.ISSUED}», "
                 f"а цей «{rental.status}»")
         game = self._get_game(rental.game_id)
+        old_days = (rental.due_date - rental.issue_date).days
+        old_cost = rental.cost
         rental.due_date = rental.issue_date + timedelta(days=days)  # BR-02
         rental.cost = round(game.price_per_day * days, 2)          # BR-03
-        self.db.update_rental(rental)
+        with self.db.transaction():  # rentals + operations разом
+            self.db.update_rental(rental)
+            self.db.add_operation(Operation(
+                rental.id, OperationType.EXTEND, today or date.today(),
+                status_from=rental.status, status_to=rental.status,
+                amount=round(rental.cost - old_cost, 2),
+                note=f"строк {old_days} → {days} дн., вартість "
+                     f"{old_cost:.2f} → {rental.cost:.2f} грн"))
         self.check_overdue(today)  # якщо новий строк уже минув
         return self.db.get_rental(rental_id)
 
-    def cancel_rental(self, rental_id, today=None):
-        """Анулювати помилкову видачу: DELETE прокату + примірник назад у games.
+    def check_rental_for_cancel(self, rental_id, today=None):
+        """BR-20: чи можна скасувати прокат. Повертає Rental або ValueError.
 
-        Дозволено тільки для прокату «Видано» (без прострочення і штрафу).
+        Скасувати (помилкова видача, клієнт одразу відмовився) можна тільки
+        прокат «Видано» і не пізніше ніж через CANCEL_PERIOD_DAYS день після
+        видачі. Прострочений або давній прокат закривається тільки поверненням.
         """
+        today = today or date.today()
         self.check_overdue(today)
         rental = self._get_rental(rental_id)
+        if rental.status == RentalStatus.CANCELLED:
+            raise ValueError(f"Прокат {rental_id} уже скасовано, "
+                             f"повторне скасування неможливе")
         if rental.status != RentalStatus.ISSUED:
+            hint = (" Гру вже повернено." if rental.status == RentalStatus.RETURNED
+                    else " Оформіть повернення (головне меню → 4).")
             raise ValueError(
-                f"Анулювати можна тільки прокат «{RentalStatus.ISSUED}», "
-                f"а цей «{rental.status}»")
-        game = self._get_game(rental.game_id)
-        game.return_copy()
-        with self.db.transaction():  # rentals + games разом
-            self.db.delete_rental(rental_id)
-            self.db.update_game(game)
-        return game
+                f"Скасувати можна тільки прокат «{RentalStatus.ISSUED}», "
+                f"а цей «{rental.status}».{hint}")
+        if (today - rental.issue_date).days > CANCEL_PERIOD_DAYS:
+            raise ValueError(
+                f"Скасувати можна лише в день видачі або наступного дня "
+                f"(видано {rental.issue_date.isoformat()}). "
+                f"Оформіть повернення (головне меню → 4)")
+        return rental
+
+    def cancel_rental(self, rental_id, today=None):
+        """Скасувати помилкову видачу (BR-20). Повертає гру з новим залишком.
+
+        В одній транзакції: статус прокату «Скасовано» (UPDATE з умовою
+        status = 'ISSUED'), примірник назад у games, запис в operations.
+        Запис прокату НЕ видаляється: історія зберігається.
+        """
+        today = today or date.today()
+        rental = self.check_rental_for_cancel(rental_id, today)
+        old_status = rental.status
+        rental.cancel()  # BR-10: ISSUED -> CANCELLED
+        with self.db.transaction():  # rentals + games + operations разом
+            if self.db.finish_rental(rental, [RentalStatus.ISSUED]) != 1:
+                raise ValueError(f"Прокат {rental_id} уже завершено іншою операцією")
+            if self.db.return_game_copy(rental.game_id) != 1:
+                raise ValueError("Усі примірники гри вже на місці, дані не узгоджені")
+            self.db.add_operation(Operation(
+                rental.id, OperationType.CANCEL, today,
+                status_from=old_status, status_to=rental.status,
+                amount=rental.cost,
+                note=f"помилкова видача, повернути клієнту {rental.cost:.2f} грн"))
+        return self._get_game(rental.game_id)
 
     # --- видача: основний бізнес-процес (День 9) ---
 
@@ -334,11 +419,15 @@ class RentalService:
             game_id=plan.game.id, client_id=plan.client.id,
             issue_date=plan.issue_date, due_date=plan.due_date, cost=plan.cost,
         )
-        with self.db.transaction():  # games + rentals разом
+        with self.db.transaction():  # games + rentals + operations разом
             if self.db.take_game_copy(plan.game.id) != 1:  # BR-01 на рівні БД
                 raise ValueError(
                     f"Немає вільних примірників гри «{plan.game.title}»")
             self.db.add_rental(rental)
+            self.db.add_operation(Operation(  # День 10: історія
+                rental.id, OperationType.ISSUE, plan.issue_date,
+                status_to=rental.status, amount=rental.cost,
+                note=f"{plan.days} дн., повернути до {plan.due_date.isoformat()}"))
         return rental
 
     def issue_summary(self, rental_id):
@@ -371,36 +460,109 @@ class RentalService:
             return self.regular_strategy
         return self.fine_strategy
 
-    def return_game(self, rental_id, return_date=None):
-        """UC-04. Повернути гру. Повертає Fine при запізненні або None."""
-        return_date = return_date or date.today()
-        rental = self._get_rental(rental_id)
-        game = self._get_game(rental.game_id)
-        strategy = self._strategy_for(rental.client_id)  # до закриття прокату
+    def check_rental_for_return(self, rental_id):
+        """Крок 1 повернення: прокат існує і ще не завершений (BR-07, BR-10).
 
-        rental.close(return_date)  # BR-07, BR-10
-        game.return_copy()
+        Повертає Rental. ValueError, якщо гру вже повернено або прокат
+        скасовано: повторне завершення неможливе.
+        """
+        rental = self._get_rental(rental_id)
+        if rental.status == RentalStatus.RETURNED:
+            raise ValueError(
+                f"Прокат {rental_id} уже закрито: гру повернено "
+                f"{rental.return_date.isoformat()}. Повторне повернення неможливе")
+        if rental.status == RentalStatus.CANCELLED:
+            raise ValueError(f"Прокат {rental_id} скасовано, повертати нічого")
+        return rental
+
+    def prepare_return(self, rental_id, return_date=None):
+        """Перевірити повернення і порахувати штраф, НЕ змінюючи базу.
+
+        Повертає ReturnPlan. ValueError, якщо прокат уже завершено (BR-10)
+        або дата повернення раніше дати видачі (BR-07).
+        """
+        return_date = return_date or date.today()
+        self.check_overdue(return_date)  # BR-08: статус «Прострочено», якщо треба
+        rental = self.check_rental_for_return(rental_id)
+        if return_date < rental.issue_date:  # BR-07
+            raise ValueError("Дата повернення не може бути раніше дати видачі")
+        game = self._get_game(rental.game_id)
+        days = rental.days_overdue(return_date)
+        strategy = self._strategy_for(rental.client_id)  # до закриття прокату
+        return ReturnPlan(
+            rental=rental, game=game, client=self._get_client(rental.client_id),
+            return_date=return_date, days_overdue=days,
+            fine_amount=strategy.calculate(game.price_per_day, days) if days else 0.0,
+            tariff=strategy.NAME,
+        )
+
+    def return_game(self, rental_id, return_date=None):
+        """UC-04. Повернути гру. Повертає Fine при запізненні або None.
+
+        Перевірки виконуються ще раз безпосередньо перед збереженням.
+        В ОДНІЙ транзакції:
+          1) UPDATE rentals: «Повернено» + дата (тільки якщо статус ще
+             «Видано» або «Прострочено»: умова прямо в WHERE);
+          2) UPDATE games: available_copies + 1;
+          3) INSERT INTO fines, якщо було прострочення (BR-09);
+          4) INSERT INTO operations: запис в історію.
+        Будь-яка помилка -> ROLLBACK, база не змінюється.
+        """
+        plan = self.prepare_return(rental_id, return_date)
+        rental = plan.rental
+        old_status = rental.status
+        rental.close(plan.return_date)  # BR-07, BR-10
 
         fine = None
-        days = rental.days_overdue(return_date)
-        if days > 0:  # BR-09
-            fine = Fine(rental_id=rental.id, days_overdue=days,
-                        amount=strategy.calculate(game.price_per_day, days))
-        with self.db.transaction():  # rentals + games + fines разом
-            self.db.update_rental(rental)
-            self.db.update_game(game)
+        if plan.days_overdue > 0:  # BR-09
+            fine = Fine(rental_id=rental.id, days_overdue=plan.days_overdue,
+                        amount=plan.fine_amount)
+        note = (f"прострочено {plan.days_overdue} дн., штраф {plan.fine_amount:.2f} грн"
+                if fine else "вчасно, без штрафу")
+        with self.db.transaction():  # rentals + games + fines + operations
+            if self.db.finish_rental(rental, ACTIVE) != 1:  # захист від повтору
+                raise ValueError(f"Прокат {rental_id} уже закрито, "
+                                 f"повторне повернення неможливе")
+            if self.db.return_game_copy(rental.game_id) != 1:
+                raise ValueError("Усі примірники гри вже на місці, дані не узгоджені")
             if fine:
                 self.db.add_fine(fine)
+            self.db.add_operation(Operation(
+                rental.id, OperationType.RETURN, plan.return_date,
+                status_from=old_status, status_to=rental.status,
+                amount=fine.amount if fine else 0.0, note=note))
         return fine
 
+    def return_summary(self, rental_id):
+        """Результат повернення, прочитаний з бази після збереження."""
+        rows = self.db.rental_details(rental_id=rental_id)
+        if not rows:
+            raise ValueError(f"Прокат з ID {rental_id} не знайдено")
+        rental, game_title, client_name = rows[0]
+        unpaid = self.db.list_fines(client_id=rental.client_id, only_unpaid=True)
+        return ReturnResult(
+            rental=rental, game_title=game_title, client_name=client_name,
+            game=self._get_game(rental.game_id),
+            fine=self.db.get_fine_by_rental(rental_id),
+            active_count=len(self.active_rentals(rental.client_id)),
+            unpaid_total=round(sum(f.amount for f in unpaid), 2),
+        )
+
     def check_overdue(self, today=None):
-        """BR-08: позначити прострочені прокати. Повертає, скільки змінено."""
+        """BR-08: позначити прострочені прокати. Повертає, скільки змінено.
+
+        Кожна зміна статусу записується в історію операцій.
+        """
         today = today or date.today()
         changed = 0
         with self.db.transaction():
             for rental in self.db.list_rentals(statuses=[RentalStatus.ISSUED]):
                 if rental.mark_overdue(today):
                     self.db.update_rental(rental)
+                    self.db.add_operation(Operation(
+                        rental.id, OperationType.OVERDUE, today,
+                        status_from=RentalStatus.ISSUED, status_to=rental.status,
+                        note=f"строк минув {rental.due_date.isoformat()}"))
                     changed += 1
         return changed
 
@@ -408,14 +570,29 @@ class RentalService:
         self.check_overdue(today)
         return self.db.list_rentals(statuses=[RentalStatus.OVERDUE])
 
-    def pay_fine(self, fine_id):
-        """UC-06. Сплатити штраф."""
+    def pay_fine(self, fine_id, pay_date=None):
+        """UC-06. Сплатити штраф (повторна оплата неможлива)."""
         fine = self.db.get_fine(fine_id)
         if fine is None:
             raise ValueError(f"Штраф з ID {fine_id} не знайдено")
-        fine.pay()
-        self.db.update_fine(fine)
+        fine.pay()  # «Штраф уже сплачено», якщо is_paid
+        rental = self._get_rental(fine.rental_id)
+        with self.db.transaction():  # fines + operations разом
+            if self.db.mark_fine_paid(fine_id) != 1:
+                raise ValueError("Штраф уже сплачено")
+            self.db.add_operation(Operation(
+                rental.id, OperationType.FINE_PAID, pay_date or date.today(),
+                status_from=rental.status, status_to=rental.status,
+                amount=fine.amount, note=f"штраф #{fine.id}"))
         return fine
+
+    def operation_history(self, rental_id=None, client_id=None):
+        """Історія операцій з бази: [(Operation, назва гри, ПІБ клієнта)]."""
+        if rental_id is not None:
+            self._get_rental(rental_id)
+        if client_id is not None:
+            self._get_client(client_id)
+        return self.db.operation_details(rental_id=rental_id, client_id=client_id)
 
     def client_history(self, client_id):
         """UC-08. Усі прокати клієнта."""

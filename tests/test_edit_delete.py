@@ -165,7 +165,8 @@ class ServiceEditDeleteTest(unittest.TestCase):
         self.service.pay_fine(fine.id)
         self.assertEqual(self.service.delete_client(self.client.id), (1, 1))
         self.assertEqual(self.db.counts(),
-                         {"clients": 0, "games": 1, "rentals": 0, "fines": 0})
+                         {"clients": 0, "games": 1, "rentals": 0, "fines": 0,
+                          "operations": 0})
         self.assertEqual(self.db.get_game(self.game.id).available_copies, 2)
 
     # ---------- прокати ----------
@@ -190,7 +191,8 @@ class ServiceEditDeleteTest(unittest.TestCase):
     def test_cancel_rental(self):
         rental = self.issue()
         self.service.cancel_rental(rental.id, today=DAY)
-        self.assertIsNone(self.db.get_rental(rental.id))
+        # День 10: прокат не видаляється, а отримує статус «Скасовано»
+        self.assertEqual(self.db.get_rental(rental.id).status, RentalStatus.CANCELLED)
         self.assertEqual(self.db.get_game(self.game.id).available_copies, 2)
 
     def test_cancel_overdue_or_returned_rejected(self):
@@ -281,8 +283,8 @@ class MenuEditDeleteTest(unittest.TestCase):
                      "8", "4", "1", "5", "5", "1", "так", "1", "0")
         self.assertIn("Строк змінено:", output)
         self.assertIn("250.00 грн, Видано", output)
-        self.assertIn("Прокат 1 анульовано, «Діксіт»: вільно 2/2", output)
-        self.assertIn(main.EMPTY_RENTALS, output)
+        self.assertIn("Прокат 1 скасовано, «Діксіт»: вільно 2/2", output)
+        self.assertIn("250.00 грн, Скасовано", output)  # День 10: запис лишився
 
 
 if __name__ == "__main__":

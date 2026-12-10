@@ -72,6 +72,7 @@
 | `change_status(new)` | змінює статус тільки якщо перехід дозволений, інакше `ValueError` (BR-10) |
 | `mark_overdue(today) -> bool` | переводить у «Прострочено», якщо `today > due_date` (BR-08) |
 | `close(return_date)` | ставить дату повернення і статус «Повернено» (BR-07) |
+| `cancel()` | статус «Скасовано» (День 10, BR-20), запис не видаляється |
 
 ### 2.4. `Fine`: штраф
 
@@ -94,6 +95,21 @@
 | `ISSUED` | Видано | `OVERDUE`, `RETURNED` |
 | `OVERDUE` | Прострочено | `RETURNED` |
 | `RETURNED` | Повернено | нікуди (кінцевий стан) |
+| `CANCELLED` | Скасовано | нікуди (кінцевий стан, День 10) |
+
+`ISSUED` може перейти також у `CANCELLED` (BR-20). Метод `is_final()` повертає `True` для кінцевих статусів.
+
+### 2.6. `Operation`: запис історії операцій (День 10)
+
+| Атрибут | Тип | Опис |
+|---|---|---|
+| id | int | унікальний ідентифікатор |
+| rental_id | int | ID прокату |
+| op_type | OperationType | `ISSUE`, `OVERDUE`, `RETURN`, `CANCEL`, `EXTEND`, `FINE_PAID` |
+| op_date | date | дата операції |
+| status_from / status_to | RentalStatus | статус прокату до і після (`None` до видачі) |
+| amount | float | гроші операції, грн |
+| note | str | пояснення |
 
 Метод `can_change_to(new) -> bool` перевіряє перехід за цією таблицею.
 
@@ -175,7 +191,7 @@
 | due_date | TEXT | NOT NULL |
 | return_date | TEXT | NULL, поки гру не повернули |
 | cost | REAL | NOT NULL |
-| status | TEXT | NOT NULL, CHECK IN ('ISSUED', 'OVERDUE', 'RETURNED') |
+| status | TEXT | NOT NULL, CHECK IN ('ISSUED', 'OVERDUE', 'RETURNED', 'CANCELLED') |
 
 ### `fines`
 
@@ -187,6 +203,19 @@
 | amount | REAL | NOT NULL, CHECK > 0 |
 | is_paid | INTEGER | NOT NULL, DEFAULT 0 |
 
+### `operations` (День 10)
+
+| Поле | Тип | Обмеження |
+|---|---|---|
+| id | INTEGER | **PK**, AUTOINCREMENT |
+| rental_id | INTEGER | NOT NULL, **FK → rentals(id)** |
+| op_type | TEXT | NOT NULL, CHECK IN ('ISSUE', 'OVERDUE', 'RETURN', 'CANCEL', 'EXTEND', 'FINE_PAID') |
+| op_date | TEXT | NOT NULL |
+| status_from | TEXT | NULL для видачі |
+| status_to | TEXT | NOT NULL |
+| amount | REAL | NOT NULL, DEFAULT 0 |
+| note | TEXT | NOT NULL, DEFAULT '' |
+
 ## 8. Ключі та зв'язки таблиць
 
 | Зовнішній ключ | Посилається на | Зв'язок | Що забезпечує |
@@ -194,6 +223,7 @@
 | `rentals.client_id` | `clients.id` | 1 : N | Прокат не може існувати без клієнта. |
 | `rentals.game_id` | `games.id` | 1 : N | Прокат не може існувати без гри. |
 | `fines.rental_id` (UNIQUE) | `rentals.id` | 1 : 0..1 | Штраф прив'язаний до одного прокату; `UNIQUE` не дає створити два штрафи на один прокат. |
+| `operations.rental_id` | `rentals.id` | 1 : N | Кожен запис історії належить прокату (День 10). |
 
 - Зовнішні ключі в SQLite потрібно ввімкнути командою `PRAGMA foreign_keys = ON` при кожному підключенні.
 - Видалення клієнта чи гри, на які посилаються прокати, база не дозволить (поведінка за замовчуванням `ON DELETE RESTRICT`). Це підтримує бізнес-правила BR-11 і BR-12: гру з історією прокатів можна тільки списати.

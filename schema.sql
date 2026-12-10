@@ -1,6 +1,7 @@
 -- Схема бази даних rental.db (варіант 10, прокат настільних ігор).
 -- Таблиці створюються програмно в database.py (Database.create_tables),
 -- тут той самий SQL для перегляду.
+-- День 10: статус CANCELLED у rentals і таблиця operations (історія операцій).
 CREATE TABLE IF NOT EXISTS clients (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     full_name     TEXT NOT NULL,
@@ -30,7 +31,8 @@ CREATE TABLE IF NOT EXISTS rentals (
     due_date    TEXT NOT NULL,
     return_date TEXT,
     cost        REAL NOT NULL,
-    status      TEXT NOT NULL CHECK (status IN ('ISSUED', 'OVERDUE', 'RETURNED'))
+    status      TEXT NOT NULL
+                CHECK (status IN ('ISSUED', 'OVERDUE', 'RETURNED', 'CANCELLED'))
 );
 
 CREATE TABLE IF NOT EXISTS fines (
@@ -39,4 +41,16 @@ CREATE TABLE IF NOT EXISTS fines (
     days_overdue INTEGER NOT NULL CHECK (days_overdue > 0),
     amount       REAL    NOT NULL CHECK (amount > 0),
     is_paid      INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS operations (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    rental_id   INTEGER NOT NULL REFERENCES rentals(id),
+    op_type     TEXT NOT NULL CHECK (op_type IN
+                ('ISSUE', 'OVERDUE', 'RETURN', 'CANCEL', 'EXTEND', 'FINE_PAID')),
+    op_date     TEXT NOT NULL,
+    status_from TEXT,
+    status_to   TEXT NOT NULL,
+    amount      REAL NOT NULL DEFAULT 0,
+    note        TEXT NOT NULL DEFAULT ''
 );

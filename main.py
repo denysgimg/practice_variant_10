@@ -15,14 +15,24 @@
   клієнт (перевірка права на прокат) -> гра (наявність, BR-06) -> строк ->
   розрахунок і підтвердження «так/ні» -> збереження в одній транзакції ->
   результат, перечитаний з бази (залишок примірників, ліміт клієнта).
+День 10: завершення бізнес-процесу і контроль результатів.
+  4. Повернути гру: прокат -> дата -> план (прострочення, штраф) ->
+     підтвердження -> транзакція -> результат з бази. Повторне повернення
+     відхиляється з поясненням.
+  6. Сплатити штраф: список несплачених -> ID -> підтвердження.
+  8. Прокати: 5 скасувати прокат (BR-20, статус «Скасовано» замість
+     видалення), 6 історія операцій (таблиця operations).
 Дані зберігаються в SQLite (rental.db) і залишаються після перезапуску.
-Пункти 4–7 і 9 ще заглушки, їх буде зроблено на наступних днях.
+Пункти 5, 7 і 9 ще заглушки, їх буде зроблено на наступних днях.
 Будь-яке введення можна скасувати: «-» і Enter (або Ctrl+C).
 """
 
+from datetime import date
+
 from database import Database
 from models import Client, Game, RentalStatus
-from services import MAX_ACTIVE_RENTALS, MAX_DAYS, MIN_DAYS, RentalService
+from services import (ACTIVE, CANCEL_PERIOD_DAYS, MAX_ACTIVE_RENTALS, MAX_DAYS,
+                      MIN_DAYS, RentalService)
 
 APP_NAME = "Система управління прокатом настільних ігор"
 VARIANT = 10
@@ -40,6 +50,10 @@ NO = ("ні", "н", "no", "n")
 NOT_CONFIRMED = "Видалення не підтверджено, дані не змінено."
 NOTHING_CHANGED = "Нічого не змінено."
 ISSUE_NOT_CONFIRMED = "Видачу не підтверджено, прокат не оформлено."
+RETURN_NOT_CONFIRMED = "Повернення не підтверджено, дані не змінено."
+NO_ACTIVE_RENTALS = "Немає виданих ігор, повертати нічого."
+NO_UNPAID_FINES = "Несплачених штрафів немає."
+EMPTY_OPERATIONS = "Історія операцій порожня."
 
 
 class Cancelled(Exception):
@@ -128,6 +142,26 @@ def ask_yes_no(question):
         if answer in NO:
             return False
         print("  Помилка: введіть «так» або «ні».")
+
+
+def ask_date(prompt, low=None, high=None, default=None):
+    """Дата РРРР-ММ-ДД у межах [low, high] (BR-19). Enter: default."""
+    while True:
+        text = read(prompt)
+        if not text and default is not None:
+            return default
+        try:
+            value = date.fromisoformat(text)
+        except ValueError:
+            print(f"  Помилка: «{text}» не є датою. Формат дати: РРРР-ММ-ДД.")
+            continue
+        if low is not None and value < low:
+            print(f"  Помилка: дата не може бути раніше {low.isoformat()}.")
+            continue
+        if high is not None and value > high:
+            print(f"  Помилка: дата не може бути пізніше {high.isoformat()}.")
+            continue
+        return value
 
 
 def print_list(title, items, empty_message):
@@ -495,21 +529,173 @@ def change_rental_days(service):
 
 
 def cancel_rental(service):
-    row, rental_id = find_rental(service, "ID прокату для анулювання: ")
+    """Скасування помилкової видачі за правилом BR-20 (День 10)."""
+    print(f"Скасувати можна тільки прокат «{RentalStatus.ISSUED}» у день видачі "
+          f"або протягом {CANCEL_PERIOD_DAYS} дня після неї.")
+    row, rental_id = find_rental(service, "ID прокату для скасування: ")
     if row is None:
         return f"Прокат з ID {rental_id} не знайдено."
     rental, game_title, _ = row
-    if rental.status != RentalStatus.ISSUED:
-        return (f"Помилка: анулювати можна тільки прокат «Видано», "
-                f"а цей «{rental.status}». Дані не змінено.")
-    if not ask_yes_no("Анулювати прокат (помилкова видача) і повернути гру на полицю?"):
-        return NOT_CONFIRMED
     try:
-        game = service.cancel_rental(rental_id)  # DELETE FROM rentals + UPDATE games
+        service.check_rental_for_cancel(rental_id)  # BR-20, BR-10
     except ValueError as error:
         return f"Помилка: {error}. Дані не змінено."
-    return (f"Прокат {rental_id} анульовано, «{game_title}»: "
-            f"вільно {game.available_copies}/{game.total_copies}.")
+    if not ask_yes_no(f"Скасувати прокат (помилкова видача), повернути гру на "
+                      f"полицю і {rental.cost:.2f} грн клієнту?"):
+        return "Скасування не підтверджено, дані не змінено."
+    try:
+        game = service.cancel_rental(rental_id)  # UPDATE rentals, games + INSERT operations
+    except ValueError as error:
+        return f"Помилка: {error}. Дані не змінено."
+    return (f"Прокат {rental_id} скасовано, «{game_title}»: "
+            f"вільно {game.available_copies}/{game.total_copies}. "
+            f"Повернути клієнту {rental.cost:.2f} грн.\n"
+            f"  Запис прокату збережено зі статусом «{RentalStatus.CANCELLED}» "
+            f"(Прокати → 6: історія операцій).")
+
+
+# ---------- повернення гри: завершення бізнес-процесу (День 10) ----------
+
+def ask_rental_for_return(service):
+    """Крок 1 повернення: ID прокату. Немає такого ID: питає ще раз.
+
+    Повертає ID або рядок-відмову, якщо прокат уже завершено (BR-10).
+    """
+    while True:
+        rental_id = ask_int("ID прокату: ", 1)
+        if service.db.get_rental(rental_id) is None:
+            print(f"  Помилка: прокат з ID {rental_id} не знайдено. Спробуйте ще раз.")
+            continue
+        try:
+            service.check_rental_for_return(rental_id)
+        except ValueError as error:
+            return f"Помилка: {error}. {RETURN_NOT_CONFIRMED}"
+        return rental_id
+
+
+def format_return_plan(plan):
+    """Що буде оформлено при поверненні (показується перед підтвердженням)."""
+    rental, game = plan.rental, plan.game
+    lines = [
+        "Перевірка пройдена, буде оформлено повернення:",
+        f"  Прокат:  #{rental.id}, статус «{rental.status}»",
+        f"  Клієнт:  {plan.client.full_name}",
+        f"  Гра:     «{game.title}», вільно {game.available_copies}/{game.total_copies}",
+        f"  Видано {rental.issue_date.isoformat()}, повернути до "
+        f"{rental.due_date.isoformat()}, повертає {plan.return_date.isoformat()}",
+    ]
+    if plan.days_overdue:
+        lines.append(f"  Прострочено {plan.days_overdue} дн. Тариф: {plan.tariff}.")
+        lines.append(f"  Штраф: {plan.days_overdue} дн. = {plan.fine_amount:.2f} грн")
+    else:
+        lines.append("  Повернено вчасно, штрафу немає.")
+    return "\n".join(lines)
+
+
+def format_return_result(result):
+    """Результат повернення: дані, перечитані з бази після збереження."""
+    rental, game, fine = result.rental, result.game, result.fine
+    lines = [
+        f"Гру повернено, прокат {rental.id} закрито:",
+        "  " + format_rental(rental, result.game_title, result.client_name),
+        f"  Гра «{game.title}»: вільно {game.available_copies}/{game.total_copies}",
+    ]
+    if fine:
+        lines.append(f"  Нараховано штраф {fine}. Сплатити: головне меню → 6.")
+    else:
+        lines.append("  Штрафу немає.")
+    lines.append(f"  У клієнта активних прокатів: {result.active_count} з "
+                 f"{MAX_ACTIVE_RENTALS}")
+    if result.unpaid_total:
+        lines.append(f"  Несплачені штрафи клієнта: {result.unpaid_total:.2f} грн. "
+                     f"Поки їх не сплачено, нові ігри не видаються (BR-04).")
+    return "\n".join(lines)
+
+
+def return_game(service):
+    """UC-04 «Повернути гру»: завершення бізнес-процесу."""
+    today = date.today()
+    service.check_overdue(today)  # BR-08: свіжі статуси в списку
+    rows = [row for row in service.db.rental_details() if row[0].status in ACTIVE]
+    if not rows:
+        return NO_ACTIVE_RENTALS
+    print(print_list("Видані ігри", [format_rental(*row) for row in rows],
+                     NO_ACTIVE_RENTALS))
+    print(CANCEL_HINT)
+
+    checked = ask_rental_for_return(service)
+    if isinstance(checked, str):  # прокат уже завершено
+        return checked
+    rental = service.db.get_rental(checked)
+    return_date = ask_date(
+        f"Дата повернення РРРР-ММ-ДД (Enter: сьогодні, {today.isoformat()}): ",
+        low=rental.issue_date, high=today, default=today)
+    try:
+        plan = service.prepare_return(rental.id, return_date)  # база не змінюється
+    except ValueError as error:
+        return f"Помилка: {error}. {RETURN_NOT_CONFIRMED}"
+    print(format_return_plan(plan))
+    if not ask_yes_no("Підтвердити повернення?"):
+        return RETURN_NOT_CONFIRMED
+    try:
+        service.return_game(rental.id, return_date)  # rentals + games + fines + operations
+    except ValueError as error:
+        return f"Помилка: {error}. {RETURN_NOT_CONFIRMED}"
+    return format_return_result(service.return_summary(rental.id))
+
+
+# ---------- сплата штрафу (День 10) ----------
+
+def pay_fine(service):
+    """UC-06 «Сплатити штраф». Повторна оплата відхиляється."""
+    unpaid = service.db.list_fines(only_unpaid=True)
+    if not unpaid:
+        return NO_UNPAID_FINES
+    print(print_list("Несплачені штрафи", unpaid, NO_UNPAID_FINES))
+    print(CANCEL_HINT)
+    fine_id = ask_int("ID штрафу: ", 1)
+    fine = service.db.get_fine(fine_id)
+    if fine is None:
+        return f"Штраф з ID {fine_id} не знайдено."
+    if fine.is_paid:
+        return "Помилка: Штраф уже сплачено. Повторна оплата неможлива."
+    if not ask_yes_no(f"Прийняти оплату {fine.amount:.2f} грн?"):
+        return "Оплату не підтверджено, дані не змінено."
+    try:
+        service.pay_fine(fine_id)  # UPDATE fines + INSERT operations
+    except ValueError as error:
+        return f"Помилка: {error}. Дані не змінено."
+    paid = service.db.get_fine(fine_id)
+    client_id = service.db.get_rental(paid.rental_id).client_id
+    left = sum(f.amount for f in service.db.list_fines(client_id=client_id,
+                                                        only_unpaid=True))
+    tail = (f"Ще несплачено: {left:.2f} грн." if left
+            else "Боргів немає, клієнту знову можна видавати ігри.")
+    return f"Штраф сплачено:\n  {paid}\n  {tail}"
+
+
+# ---------- історія операцій (День 10) ----------
+
+def format_operation(operation, game_title, client_name):
+    return f"{operation} | «{game_title}» → {client_name}"
+
+
+def operations_history(service):
+    """Історія операцій з таблиці operations: усі або одного прокату."""
+    text = read("ID прокату (Enter: уся історія): ")
+    rental_id = None
+    if text:
+        try:
+            rental_id = int(text)
+        except ValueError:
+            return f"Помилка: «{text}» не є цілим числом."
+    try:
+        rows = service.operation_history(rental_id=rental_id)
+    except ValueError as error:
+        return f"{error}."
+    title = (f"Історія прокату #{rental_id}" if rental_id else "Історія операцій")
+    return print_list(title, [format_operation(*row) for row in rows],
+                      EMPTY_OPERATIONS)
 
 
 def rentals_menu(service):
@@ -518,7 +704,8 @@ def rentals_menu(service):
         "2": ("Знайти прокат за ID", lambda: show_rental(service)),
         "3": ("Історія клієнта", lambda: client_history(service)),
         "4": ("Змінити строк прокату", lambda: change_rental_days(service)),
-        "5": ("Анулювати прокат (помилкова видача)", lambda: cancel_rental(service)),
+        "5": ("Скасувати прокат (помилкова видача)", lambda: cancel_rental(service)),
+        "6": ("Історія операцій", lambda: operations_history(service)),
     })
 
 
@@ -530,9 +717,9 @@ def build_menu(service):
         "1": ("Каталог ігор", lambda: games_menu(service)),
         "2": ("Клієнти", lambda: clients_menu(service)),
         "3": ("Видати гру", lambda: issue_game(service)),
-        "4": ("Повернути гру", not_ready),
+        "4": ("Повернути гру", lambda: return_game(service)),
         "5": ("Прострочені прокати", not_ready),
-        "6": ("Сплатити штраф", not_ready),
+        "6": ("Сплатити штраф", lambda: pay_fine(service)),
         "7": ("Пошук і фільтрація ігор", not_ready),
         "8": ("Прокати та історія клієнта", lambda: rentals_menu(service)),
         "9": ("Статистика", not_ready),
