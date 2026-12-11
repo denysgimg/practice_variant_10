@@ -48,6 +48,12 @@
      Усе виконується SQL-запитами (database.find_*). Якщо збігів немає,
      програма так і пише і підказує змінити умови.
   Запуск з іншою базою: python main.py demo.db (демо-дані: demo_data.py).
+День 14: патерн Strategy, тарифи штрафу (docs/design-pattern.md).
+  10. Тарифи штрафів: перелік тарифів (стратегій) з формулою і прикладом,
+      зміна основного тарифу (зберігається в базі, діє для наступних
+      повернень), калькулятор «скільки за кожним тарифом» і штраф за
+      конкретним прокатом на сьогодні з тарифом, який вибере програма.
+  4. Повернути гру: у плані видно тариф, за яким рахується штраф.
 Пункти 5 і 9 ще заглушки, їх буде зроблено на наступних днях.
 Будь-яке введення можна скасувати: «-» і Enter (або Ctrl+C).
 """
@@ -63,6 +69,7 @@ from models import (GENRE_MAX_LEN, MAX_PLAYERS_LIMIT, PRICE_MAX, Client, Game,
                     RentalStatus,
                     check_email, check_phone, check_price, check_text,
                     normalize_phone)
+from fine_strategies import EXAMPLE_DAYS, EXAMPLE_PRICE
 from services import (ACTIVE, CANCEL_PERIOD_DAYS, MAX_ACTIVE_RENTALS, MAX_DAYS,
                       MAX_PLAYER_AGE, MIN_DAYS, RentalService)
 
@@ -741,7 +748,10 @@ def format_return_plan(plan):
     ]
     if plan.days_overdue:
         lines.append(f"  Прострочено {plan.days_overdue} дн. Тариф: {plan.tariff}.")
-        lines.append(f"  Штраф: {plan.days_overdue} дн. = {plan.fine_amount:.2f} грн")
+        if plan.fine_amount:
+            lines.append(f"  Штраф: {plan.days_overdue} дн. = {plan.fine_amount:.2f} грн")
+        else:
+            lines.append("  За цим тарифом штраф не нараховується (0.00 грн).")
     else:
         lines.append("  Повернено вчасно, штрафу немає.")
     return "\n".join(lines)
@@ -1100,6 +1110,113 @@ def search_menu(service):
     })
 
 
+# ---------- тарифи штрафу: патерн Strategy (День 14) ----------
+
+TARIFF_NOT_CHANGED = "Тариф не змінено."
+MAX_OVERDUE_DAYS = 365  # калькулятор: днів прострочення
+
+
+def format_tariffs(service):
+    """Список тарифів (стратегій): основний, формула, приклад розрахунку."""
+    lines = [f"Тарифи штрафу за прострочення (приклад: гра {EXAMPLE_PRICE:.2f} "
+             f"грн/день, прострочено {EXAMPLE_DAYS} дн.):"]
+    for number, info in enumerate(service.fine_tariffs(), 1):
+        strategy = info.strategy
+        mark = "  <- ОСНОВНИЙ" if info.is_current else ""
+        kind = "" if info.selectable else " (автоматично для постійних клієнтів)"
+        example = strategy.calculate(EXAMPLE_PRICE, EXAMPLE_DAYS)
+        lines.append(f"  {number}. {strategy.NAME}{kind}{mark}")
+        lines.append(f"     формула: {strategy.RULE}; приклад: {example:.2f} грн"
+                     f" ({type(strategy).__name__})")
+    lines.append("Постійний клієнт (5+ повернень вчасно) платить за пільговим "
+                 "тарифом, якщо він не дорожчий за основний.")
+    return "\n".join(lines)
+
+
+def change_tariff(service):
+    """Вибрати основний тариф. Зберігається в базі (таблиця settings)."""
+    options = [info for info in service.fine_tariffs() if info.selectable]
+    print(f"Основний тариф зараз: {service.fine_strategy.NAME}.")
+    for number, info in enumerate(options, 1):
+        print(f"  {number}. {info.strategy.NAME}" + ("  (зараз)" if info.is_current else ""))
+    print(CANCEL_HINT)
+    number = ask_int(f"Номер тарифу (1–{len(options)}, Enter: не змінювати): ",
+                     1, len(options), optional=True)
+    if number is None:
+        return TARIFF_NOT_CHANGED
+    strategy = options[number - 1].strategy
+    if strategy.CODE == service.fine_strategy.CODE:
+        return f"Цей тариф уже основний. {TARIFF_NOT_CHANGED}"
+    if not ask_yes_no(f"Зробити основним тариф «{strategy.NAME}»?"):
+        return TARIFF_NOT_CHANGED
+    service.set_fine_tariff(strategy.CODE)
+    return (f"Основний тариф змінено: {service.fine_strategy.NAME}.\n"
+            f"Діє для наступних повернень і після перезапуску програми. "
+            f"Уже нараховані штрафи не змінюються.")
+
+
+def format_fine_options(options):
+    lines = []
+    for option in options:
+        marks = []
+        if option.is_current:
+            marks.append("основний")
+        if option.is_applied:
+            marks.append("буде застосовано")
+        tail = f"  <- {', '.join(marks)}" if marks else ""
+        lines.append(f"  {option.amount:>8.2f} грн  {option.strategy.NAME}{tail}")
+    return lines
+
+
+def compare_tariffs(service):
+    """Калькулятор: штраф за кожним тарифом для ціни і днів прострочення."""
+    print(CANCEL_HINT)
+    price = ask_price("Ціна гри за день, грн: ")
+    days = ask_int(f"Днів прострочення (0–{MAX_OVERDUE_DAYS}): ", 0, MAX_OVERDUE_DAYS)
+    lines = [f"Штраф за {days} дн. прострочення гри за {price:.2f} грн/день:"]
+    lines += format_fine_options(service.compare_fines(price, days))
+    return "\n".join(lines)
+
+
+def fine_for_rental(service):
+    """Скільки заплатить клієнт, якщо поверне гру сьогодні (база не змінюється)."""
+    today = date.today()
+    service.check_overdue(today)
+    rows = [row for row in service.db.rental_details() if row[0].status in ACTIVE]
+    if not rows:
+        return NO_ACTIVE_RENTALS
+    print(print_list("Видані ігри", [format_rental(*row) for row in rows],
+                     NO_ACTIVE_RENTALS))
+    print(CANCEL_HINT)
+    rental_id = ask_id("ID прокату: ")
+    preview = service.fine_preview(rental_id, today)
+    rental, game = preview.rental, preview.game
+    who = "постійний клієнт" if preview.is_regular else "звичайний клієнт"
+    lines = [
+        f"Прокат #{rental.id}: «{game.title}» ({game.price_per_day:.2f} грн/день), "
+        f"{preview.client.full_name} ({who})",
+        f"  Повернути до {rental.due_date.isoformat()}, якщо повернуть сьогодні "
+        f"({today.isoformat()}): прострочено {preview.days_overdue} дн.",
+    ]
+    if not preview.days_overdue:
+        lines.append("  Строк ще не минув, штрафу не буде.")
+        return "\n".join(lines)
+    lines.append(f"  Програма застосує тариф: {preview.strategy.NAME}, "
+                 f"штраф {preview.amount:.2f} грн")
+    lines.append("  Порівняння тарифів:")
+    lines += format_fine_options(preview.options)
+    return "\n".join(lines)
+
+
+def tariffs_menu(service):
+    return run_submenu("Тарифи штрафів", {
+        "1": ("Переглянути тарифи", lambda: format_tariffs(service)),
+        "2": ("Змінити основний тариф", lambda: change_tariff(service)),
+        "3": ("Порівняти тарифи (калькулятор)", lambda: compare_tariffs(service)),
+        "4": ("Штраф за прокатом на сьогодні", lambda: fine_for_rental(service)),
+    })
+
+
 # ---------- головне меню ----------
 
 def build_menu(service):
@@ -1114,6 +1231,7 @@ def build_menu(service):
         "7": ("Пошук, фільтрація і сортування", lambda: search_menu(service)),
         "8": ("Прокати та історія клієнта", lambda: rentals_menu(service)),
         "9": ("Статистика", not_ready),
+        "10": ("Тарифи штрафів", lambda: tariffs_menu(service)),
     }
 
 

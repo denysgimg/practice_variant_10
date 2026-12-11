@@ -123,11 +123,13 @@
 |---|---|---|
 | `Database` | `database.py` | Відкриває з'єднання з `rental.db`, створює таблиці, виконує параметризовані SQL-запити (додати, отримати, оновити, видалити, пошук). Перетворює рядки БД на об'єкти `Game`, `Client`, `Rental`, `Fine`. |
 | `RentalService` | `services.py` | Бізнес-логіка: видача, повернення, перевірка прострочень, сплата штрафу, перевірка права клієнта. Використовує `Database` для збереження і `FineStrategy` для розрахунку штрафу. |
-| `FineStrategy` | `services.py` | Інтерфейс (абстрактний клас) з методом `calculate(price_per_day, days_overdue)`. |
-| `StandardFineStrategy` | `services.py` | Штраф = днів × 50% ціни за день. |
-| `RegularClientFineStrategy` | `services.py` | Пільговий тариф для постійних клієнтів (5 і більше повернень без запізнень): днів × 25% ціни за день. |
+| `FineStrategy` | `fine_strategies.py` | Інтерфейс (абстрактний клас) з методом `calculate(price_per_day, days_overdue)`. |
+| `StandardFineStrategy` | `fine_strategies.py` | Стандартний тариф (BR-09): днів × 50% ціни за день. |
+| `GraceDayFineStrategy` | `fine_strategies.py` | Акція: перший день прострочення без штрафу, далі 50% ціни за день (День 14). |
+| `CappedFineStrategy` | `fine_strategies.py` | 50% ціни за день, але не більше вартості 5 днів прокату (День 14). |
+| `RegularClientFineStrategy` | `fine_strategies.py` | Пільговий тариф для постійних клієнтів (5 і більше повернень без запізнень): днів × 25% ціни за день. |
 
-Це заготовка патерна **Strategy**: `RentalService` не знає, як саме рахується штраф, а просто викликає `fine_strategy.calculate(...)`. Щоб додати новий тариф, достатньо створити новий клас-стратегію, не змінюючи сервіс. Детальне обґрунтування буде на День 14.
+Це патерн **Strategy**: `RentalService` (контекст) не знає, як саме рахується штраф, а викликає `strategy.calculate(...)` у вибраної стратегії. Основний тариф вибирає адміністратор у меню (10. Тарифи штрафів), вибір зберігається в таблиці `settings`. Щоб додати новий тариф, достатньо створити новий клас-стратегію, не змінюючи сервіс. Обґрунтування, учасники і UML-діаграма: [design-pattern.md](design-pattern.md).
 
 ## 4. Зв'язки між класами
 
@@ -140,7 +142,7 @@
 | RentalService → Database | залежність «use» | | Сервіс зберігає і читає дані через `Database`. |
 | RentalService → Rental | залежність «create» | | Сервіс створює нові прокати під час видачі. |
 | RentalService → FineStrategy | залежність «use» | | Сервіс рахує штраф через обрану стратегію. |
-| Standard/RegularClientFineStrategy ⇢ FineStrategy | реалізація | | Конкретні стратегії реалізують інтерфейс. |
+| Standard/GraceDay/Capped/RegularClientFineStrategy ⇢ FineStrategy | реалізація | | Конкретні стратегії реалізують інтерфейс. |
 
 ## 5. Де і як зберігаються об'єкти
 

@@ -63,6 +63,10 @@ UPDATE status лише за дозволеним переходом, інакш�
     датами. Популярність гри і борг клієнта рахуються в тому ж запиті
     (LEFT JOIN, COUNT, SUM, GROUP BY).
 
+День 14: таблиця settings (ключ -> значення) і методи get_setting,
+set_setting. У ній зберігається поточний тариф штрафу (fine_tariff),
+який вибирає адміністратор: патерн Strategy, docs/design-pattern.md.
+
 Тут немає бізнес-правил: «чи можна видати гру» вирішує services.py,
 а «чи правильні дані» перевіряють самі класи (validate).
 """
@@ -78,7 +82,8 @@ from models import (EMAIL_MAX_LEN, GENRE_MAX_LEN, INITIAL_STATUS, MAX_PLAYERS_LI
 
 DEFAULT_PATH = "rental.db"
 TABLES = ("clients", "games", "rentals", "fines", "operations")  # дані
-RULE_TABLES = ("status_transitions",)  # День 11: правила переходів станів
+RULE_TABLES = ("status_transitions",  # День 11: правила переходів станів
+               "settings")            # День 14: налаштування (поточний тариф штрафу)
 STATE_ERROR = "Недопустимий перехід стану прокату"
 DATA_ERROR = "Некоректні дані"  # День 12: префікс повідомлень тригерів перевірки
 BUSY_TIMEOUT = 5  # секунд чекати, якщо базу заблокувала інша програма
@@ -307,6 +312,12 @@ CREATE TABLE IF NOT EXISTS status_transitions (
     event       TEXT NOT NULL,
     PRIMARY KEY (from_status, to_status)
 );
+
+-- День 14: налаштування програми (ключ -> значення), напр. fine_tariff
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY CHECK (length(key) > 0),
+    value TEXT NOT NULL
+);
 """
 
 # День 11: тригери перевіряють стан прокату в самій базі.
@@ -501,6 +512,20 @@ class Database:
             PRAGMA foreign_keys = ON;
         """)
         return True
+
+    # ---------- налаштування (День 14) ----------
+
+    def get_setting(self, key, default=None):
+        """Значення налаштування з таблиці settings або default."""
+        rows = self._query("SELECT value FROM settings WHERE key = ?", (key,))
+        return rows[0]["value"] if rows else default
+
+    def set_setting(self, key, value):
+        """Зберегти налаштування (INSERT або UPDATE того самого ключа)."""
+        self._execute(
+            "INSERT INTO settings (key, value) VALUES (?, ?)"
+            " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value))
 
     def table_names(self):
         """Назви таблиць, які є у файлі бази (для перевірки схеми)."""

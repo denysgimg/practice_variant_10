@@ -44,14 +44,27 @@
   і виклик SQL-запиту з database.py (find_games, find_clients,
   find_rentals). Порожня умова означає «не фільтрувати».
 
-Розрахунок штрафу винесено в окремі класи-стратегії (патерн Strategy).
+День 14: патерн Strategy для розрахунку штрафу (docs/design-pattern.md).
+  Стратегії (алгоритми розрахунку) лежать у fine_strategies.py, а
+  RentalService є контекстом: тримає поточну стратегію (тариф, який
+  вибрав адміністратор, зберігається в таблиці settings), для
+  постійного клієнта бере пільгову, якщо вона не дорожча, і викликає
+  strategy.calculate(). Формули тут немає, тому новий тариф не змінює
+  ні повернення, ні цей клас.
+  fine_tariffs / set_fine_tariff: перелік і зміна тарифу,
+  choose_fine_strategy: вибір стратегії для клієнта,
+  compare_fines: сума за кожним тарифом (калькулятор),
+  fine_preview: скільки заплатить клієнт, якщо поверне гру сьогодні.
 """
 
-from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import date, timedelta
 
 from database import SEARCH_MAX_LEN
+from fine_strategies import (  # noqa: F401 - класи стратегій доступні й звідси
+    BASE_TARIFFS, DEFAULT_TARIFF, FINE_STRATEGIES, CappedFineStrategy,
+    FineStrategy, GraceDayFineStrategy, RegularClientFineStrategy,
+    StandardFineStrategy, make_fine_strategy)
 from models import (MAX_PLAYERS_LIMIT, PRICE_MAX, Client, Fine, Game,
                     InvalidTransition, Operation, OperationType, Rental,
                     RentalStatus, check_text, event_for, forbidden_reason)
@@ -63,6 +76,7 @@ REGULAR_CLIENT_RETURNS = 5    # повернень вчасно, щоб стат
 CANCEL_PERIOD_DAYS = 1        # BR-20: скасувати можна в день видачі або наступного дня
 ACTIVE = (RentalStatus.ISSUED, RentalStatus.OVERDUE)  # прокат ще не завершено
 MAX_PLAYER_AGE = 99           # День 13: фільтр «вік гравця»
+TARIFF_SETTING = "fine_tariff"  # День 14: ключ у таблиці settings
 
 
 # ---------- дані для видачі гри (День 9) ----------
@@ -143,34 +157,40 @@ class RentalState:
     history: list               # [Operation], де змінювався стан
 
 
-# ---------- стратегії розрахунку штрафу (BR-09) ----------
+# ---------- дані для тарифів штрафу (День 14) ----------
 
-class FineStrategy(ABC):
-    """Інтерфейс: як рахувати штраф за прострочення."""
+@dataclass
+class TariffInfo:
+    """Тариф у списку: стратегія і чи вона зараз основна."""
 
-    @abstractmethod
-    def calculate(self, price_per_day, days_overdue):
-        """Повертає суму штрафу в гривнях."""
-
-
-class StandardFineStrategy(FineStrategy):
-    """Стандартний тариф: днів × 50% ціни за день."""
-
-    RATE = 0.5
-    NAME = "стандартний, 50% ціни за день"
-
-    def calculate(self, price_per_day, days_overdue):
-        return round(days_overdue * price_per_day * self.RATE, 2)
+    strategy: FineStrategy
+    is_current: bool
+    selectable: bool     # чи можна зробити основним (пільговий: ні)
 
 
-class RegularClientFineStrategy(FineStrategy):
-    """Пільговий тариф для постійних клієнтів: днів × 25% ціни за день."""
+@dataclass
+class FineOption:
+    """Скільки був би штраф за одним тарифом."""
 
-    RATE = 0.25
-    NAME = "пільговий для постійного клієнта, 25% ціни за день"
+    strategy: FineStrategy
+    amount: float
+    is_current: bool     # основний тариф
+    is_applied: bool     # саме його вибере сервіс для цього клієнта
 
-    def calculate(self, price_per_day, days_overdue):
-        return round(days_overdue * price_per_day * self.RATE, 2)
+
+@dataclass
+class FinePreview:
+    """Штраф за прокатом, якщо гру повернуть on_date (база не змінюється)."""
+
+    rental: Rental
+    game: Game
+    client: Client
+    on_date: date
+    days_overdue: int
+    is_regular: bool
+    strategy: FineStrategy   # стратегія, яку вибрав контекст
+    amount: float
+    options: list            # [FineOption] для всіх тарифів
 
 
 # ---------- сервіс ----------
@@ -180,8 +200,10 @@ class RentalService:
 
     def __init__(self, db, fine_strategy=None,
                  regular_strategy=None):
+        """fine_strategy: основний тариф. Якщо не передано, береться тариф,
+        збережений у базі (таблиця settings), або стандартний."""
         self.db = db
-        self.fine_strategy = fine_strategy or StandardFineStrategy()
+        self.fine_strategy = fine_strategy or self._saved_strategy()
         self.regular_strategy = regular_strategy or RegularClientFineStrategy()
 
     # --- довідники ---
@@ -496,10 +518,82 @@ class RentalService:
         on_time = [r for r in returned if r.return_date <= r.due_date]
         return len(on_time) >= REGULAR_CLIENT_RETURNS
 
-    def _strategy_for(self, client_id):
-        if self.is_regular_client(client_id):
-            return self.regular_strategy
-        return self.fine_strategy
+    # --- тарифи штрафу: контекст патерна Strategy (День 14) ---
+
+    def _saved_strategy(self):
+        """Тариф із таблиці settings. Немає або невідомий код: стандартний."""
+        code = self.db.get_setting(TARIFF_SETTING, DEFAULT_TARIFF)
+        if code not in BASE_TARIFFS:
+            code = DEFAULT_TARIFF
+        return make_fine_strategy(code)
+
+    def fine_tariffs(self):
+        """Усі тарифи: [TariffInfo], основний позначено is_current."""
+        return [TariffInfo(strategy=cls(),
+                           is_current=code == self.fine_strategy.CODE,
+                           selectable=code in BASE_TARIFFS)
+                for code, cls in FINE_STRATEGIES.items()]
+
+    def set_fine_tariff(self, code):
+        """Зробити тариф code основним і зберегти вибір у базі.
+
+        Діє для наступних повернень; уже нараховані штрафи не змінюються.
+        ValueError: невідомий код або пільговий тариф (він не основний).
+        """
+        strategy = make_fine_strategy(code)
+        if code not in BASE_TARIFFS:
+            raise ValueError(f"Тариф «{strategy.NAME}» діє автоматично для "
+                             f"постійних клієнтів, основним його зробити не можна")
+        self.db.set_setting(TARIFF_SETTING, code)
+        self.fine_strategy = strategy
+        return strategy
+
+    def choose_fine_strategy(self, client_id, price_per_day, days_overdue):
+        """Яку стратегію застосувати до клієнта.
+
+        Звичайний клієнт: основний тариф. Постійний: пільговий, але
+        тільки якщо він не дорожчий за основний (пільга не може зробити
+        штраф більшим, напр. в акцію «перший день без штрафу»).
+        """
+        base = self.fine_strategy
+        if not self.is_regular_client(client_id):
+            return base
+        regular = self.regular_strategy
+        if (regular.calculate(price_per_day, days_overdue)
+                <= base.calculate(price_per_day, days_overdue)):
+            return regular
+        return base
+
+    def compare_fines(self, price_per_day, days_overdue, applied=None):
+        """Сума штрафу за кожним тарифом: [FineOption] (калькулятор)."""
+        if price_per_day <= 0 or price_per_day > PRICE_MAX:
+            raise ValueError(f"Ціна за день має бути від 0.01 до {PRICE_MAX:.0f} грн")
+        if days_overdue < 0:
+            raise ValueError("Кількість днів прострочення не може бути від'ємною")
+        applied = applied or self.fine_strategy
+        return [FineOption(strategy=info.strategy,
+                           amount=info.strategy.calculate(price_per_day, days_overdue),
+                           is_current=info.is_current,
+                           is_applied=info.strategy.CODE == applied.CODE)
+                for info in self.fine_tariffs()]
+
+    def fine_preview(self, rental_id, on_date=None):
+        """Скільки заплатить клієнт, якщо поверне гру on_date. База не змінюється
+        (крім звичайного оновлення статусу «Прострочено», BR-08)."""
+        on_date = on_date or date.today()
+        self.check_overdue(on_date)
+        rental = self.check_rental_for_return(rental_id)
+        if on_date < rental.issue_date:
+            raise ValueError("Дата повернення не може бути раніше дати видачі")
+        game = self._get_game(rental.game_id)
+        days = rental.days_overdue(on_date)
+        strategy = self.choose_fine_strategy(rental.client_id, game.price_per_day, days)
+        return FinePreview(
+            rental=rental, game=game, client=self._get_client(rental.client_id),
+            on_date=on_date, days_overdue=days,
+            is_regular=self.is_regular_client(rental.client_id),
+            strategy=strategy, amount=strategy.calculate(game.price_per_day, days),
+            options=self.compare_fines(game.price_per_day, days, applied=strategy))
 
     def check_rental_for_return(self, rental_id):
         """Крок 1 повернення: прокат існує і ще не завершений (BR-07, BR-10).
@@ -529,7 +623,8 @@ class RentalService:
             raise ValueError("Дата повернення не може бути раніше дати видачі")
         game = self._get_game(rental.game_id)
         days = rental.days_overdue(return_date)
-        strategy = self._strategy_for(rental.client_id)  # до закриття прокату
+        # День 14: контекст вибирає стратегію (до закриття прокату), формули тут немає
+        strategy = self.choose_fine_strategy(rental.client_id, game.price_per_day, days)
         return ReturnPlan(
             rental=rental, game=game, client=self._get_client(rental.client_id),
             return_date=return_date, days_overdue=days,
@@ -555,11 +650,17 @@ class RentalService:
         rental.close(plan.return_date)  # BR-07, BR-10
 
         fine = None
-        if plan.days_overdue > 0:  # BR-09
+        if plan.days_overdue > 0 and plan.fine_amount > 0:  # BR-09
             fine = Fine(rental_id=rental.id, days_overdue=plan.days_overdue,
                         amount=plan.fine_amount)
-        note = (f"прострочено {plan.days_overdue} дн., штраф {plan.fine_amount:.2f} грн"
-                if fine else "вчасно, без штрафу")
+        if fine:
+            note = (f"прострочено {plan.days_overdue} дн., штраф "
+                    f"{plan.fine_amount:.2f} грн, тариф: {plan.tariff}")
+        elif plan.days_overdue:  # тариф не нарахував штрафу (пільговий день)
+            note = (f"прострочено {plan.days_overdue} дн., штраф не нараховано, "
+                    f"тариф: {plan.tariff}")
+        else:
+            note = "вчасно, без штрафу"
         with self.db.transaction():  # rentals + games + fines + operations
             if self.db.finish_rental(rental, ACTIVE) != 1:  # захист від повтору
                 raise ValueError(f"Прокат {rental_id} уже закрито, "

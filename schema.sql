@@ -7,6 +7,8 @@
 -- День 12: тригери перевірки даних (*_check_*): довжина тексту, формат
 -- телефону, email і дат, цілі числа, межі ціни, порядок дат прокату
 -- (database.VALIDATION_RULES, docs/validation.md).
+-- День 14: таблиця settings (поточний тариф штрафу, патерн Strategy,
+-- docs/design-pattern.md).
 CREATE TABLE IF NOT EXISTS clients (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     full_name     TEXT NOT NULL,
@@ -66,6 +68,14 @@ CREATE TABLE IF NOT EXISTS status_transitions (
     event       TEXT NOT NULL,
     PRIMARY KEY (from_status, to_status)
 );
+
+-- День 14: налаштування програми (ключ -> значення), напр. fine_tariff
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY CHECK (length(key) > 0),
+    value TEXT NOT NULL
+);
+-- Поточний тариф штрафу: standard | grace | capped (fine_strategies.py)
+INSERT OR IGNORE INTO settings (key, value) VALUES ('fine_tariff', 'standard');
 
 -- Дозволені переходи (заповнюються з models.TRANSITIONS)
 INSERT OR IGNORE INTO status_transitions (from_status, to_status, event) VALUES
