@@ -30,8 +30,8 @@ class ServiceTest(unittest.TestCase):
         self.assertIsNotNone(self.game.id)
         loaded = self.db.get_client(self.client.id)
         self.assertEqual(loaded.full_name, "Коваленко Олена")
-        self.assertEqual(self.db.search_games("дік")[0].title, "Діксіт")
-        self.assertEqual(len(self.db.search_games(players=2)), 0)
+        self.assertEqual(self.service.search_games("дік")[0][0].title, "Діксіт")
+        self.assertEqual(len(self.service.search_games(players=2)), 0)
 
     def test_duplicate_phone(self):
         with self.assertRaises(ValueError):

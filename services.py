@@ -55,23 +55,40 @@
   choose_fine_strategy: вибір стратегії для клієнта,
   compare_fines: сума за кожним тарифом (калькулятор),
   fine_preview: скільки заплатить клієнт, якщо поверне гру сьогодні.
+
+День 15: рефакторинг та інтеграційна перевірка (docs/integration-check.md).
+  * RentalService став єдиною точкою входу для меню: main.py більше не
+    звертається до service.db, а читає дані методами сервісу (get_game,
+    list_games, rental_rows, active_rental_rows, unpaid_fines ...).
+  * Сервіс не імпортує database.py: межі SEARCH_MAX_LEN і
+    MAX_ACTIVE_RENTALS тепер у models.py. Сервіс знає лише інтерфейс
+    сховища (об'єкт db з методами get_*/list_*/add_*), тому працює і з
+    підставною реалізацією без SQLite (tests/test_integration.py).
+  * Бізнес-розрахунки, які були в меню, перенесено сюди: борг клієнта
+    (unpaid_total), підсумок оплати (payment_summary), картка клієнта
+    (client_summary).
+  * Повтори «знайти прокат з назвою гри і ПІБ або помилка» (3 рази) і
+    «сума несплачених штрафів» (3 рази) винесено в _rental_row і
+    unpaid_total; список статусів [ISSUED, OVERDUE] замінено на ACTIVE.
+  * Нові сценарії для пунктів меню, які були заглушками:
+    overdue_report (5. Прострочені прокати) і statistics (9. Статистика).
 """
 
 from dataclasses import dataclass
 from datetime import date, timedelta
 
-from database import SEARCH_MAX_LEN
 from fine_strategies import (  # noqa: F401 - класи стратегій доступні й звідси
     BASE_TARIFFS, DEFAULT_TARIFF, FINE_STRATEGIES, CappedFineStrategy,
     FineStrategy, GraceDayFineStrategy, RegularClientFineStrategy,
     StandardFineStrategy, make_fine_strategy)
-from models import (MAX_PLAYERS_LIMIT, PRICE_MAX, Client, Fine, Game,
-                    InvalidTransition, Operation, OperationType, Rental,
-                    RentalStatus, check_text, event_for, forbidden_reason)
+from models import (MAX_ACTIVE_RENTALS, MAX_PLAYERS_LIMIT, PRICE_MAX,
+                    SEARCH_MAX_LEN, Client, Fine, Game, InvalidTransition,
+                    Operation, OperationType, Rental, RentalStatus, check_text,
+                    event_for, forbidden_reason)
 
 MIN_DAYS = 1
 MAX_DAYS = 14                 # BR-02
-MAX_ACTIVE_RENTALS = 3        # BR-05
+# MAX_ACTIVE_RENTALS (BR-05) з Дня 15 визначено в models.py, імпортовано вище
 REGULAR_CLIENT_RETURNS = 5    # повернень вчасно, щоб стати постійним клієнтом
 CANCEL_PERIOD_DAYS = 1        # BR-20: скасувати можна в день видачі або наступного дня
 ACTIVE = (RentalStatus.ISSUED, RentalStatus.OVERDUE)  # прокат ще не завершено
@@ -193,6 +210,66 @@ class FinePreview:
     options: list            # [FineOption] для всіх тарифів
 
 
+# ---------- звіти (День 15) ----------
+
+@dataclass
+class ClientSummary:
+    """Картка клієнта: скільки прокатів усього, на руках і борг."""
+
+    client: Client
+    rentals_count: int
+    active_count: int
+    unpaid_total: float
+
+
+@dataclass
+class PaymentResult:
+    """Що стало після оплати штрафу: дані, перечитані з бази."""
+
+    fine: Fine
+    client_name: str
+    unpaid_left: float   # скільки ще винен клієнт
+
+
+@dataclass
+class OverdueItem:
+    """Прострочений прокат і штраф, якщо гру повернуть сьогодні."""
+
+    rental: Rental
+    game_title: str
+    client: Client
+    days_overdue: int
+    fine_amount: float
+    tariff: str
+
+
+@dataclass
+class Statistics:
+    """Зведені показники для пункту меню 9."""
+
+    on_date: date
+    game_titles: int
+    active_titles: int
+    copies: int
+    rented_copies: int
+    clients: int
+    rentals_by_status: dict   # {RentalStatus: кількість}
+    revenue: float            # вартість прокатів без скасованих
+    fines_count: int
+    fines_total: float
+    fines_paid: float
+    overdue_fines_expected: float  # якщо всі прострочені повернуть сьогодні
+    top_games: list           # [(назва, кількість прокатів)]
+
+    @property
+    def rentals_total(self):
+        return sum(self.rentals_by_status.values())
+
+    @property
+    def fines_unpaid(self):
+        return round(self.fines_total - self.fines_paid, 2)
+
+
 # ---------- сервіс ----------
 
 class RentalService:
@@ -233,6 +310,69 @@ class RentalService:
         if rental is None:
             raise ValueError(f"Прокат з ID {rental_id} не знайдено")
         return rental
+
+    def _rental_row(self, rental_id):
+        """(Rental, назва гри, ПІБ клієнта) або ValueError «не знайдено»."""
+        rows = self.db.rental_details(rental_id=rental_id)
+        if not rows:
+            raise ValueError(f"Прокат з ID {rental_id} не знайдено")
+        return rows[0]
+
+    # --- читання даних для меню (День 15: меню не звертається до db) ---
+
+    def get_game(self, game_id):
+        """Гра або None (меню саме пише «не знайдено»)."""
+        return self.db.get_game(game_id)
+
+    def get_client(self, client_id):
+        return self.db.get_client(client_id)
+
+    def get_rental(self, rental_id):
+        return self.db.get_rental(rental_id)
+
+    def get_fine(self, fine_id):
+        return self.db.get_fine(fine_id)
+
+    def list_games(self, only_available=False):
+        """Каталог за ID. only_available: лише ті, що можна видати зараз."""
+        games = self.db.list_games(order_by="id")
+        return [g for g in games if g.is_available()] if only_available else games
+
+    def list_clients(self):
+        return self.db.list_clients(order_by="id")
+
+    def list_genres(self):
+        return self.db.list_genres()
+
+    def find_client_by_phone(self, phone):
+        return self.db.get_client_by_phone(phone)
+
+    def count_game_rentals(self, game_id):
+        return self.db.count_rentals(game_id=game_id)
+
+    def rental_rows(self, rental_id=None, client_id=None):
+        """[(Rental, назва гри, ПІБ клієнта)]: усі, один прокат або клієнта."""
+        return self.db.rental_details(rental_id=rental_id, client_id=client_id)
+
+    def active_rental_rows(self, today=None):
+        """Видані й прострочені прокати зі свіжими статусами (BR-08)."""
+        self.check_overdue(today)
+        return [row for row in self.db.rental_details() if row[0].status in ACTIVE]
+
+    def unpaid_fines(self, client_id=None):
+        return self.db.list_fines(client_id=client_id, only_unpaid=True)
+
+    def unpaid_total(self, client_id):
+        """Сума несплачених штрафів клієнта, грн (BR-04)."""
+        return round(sum(f.amount for f in self.unpaid_fines(client_id)), 2)
+
+    def client_summary(self, client_id):
+        """Картка клієнта: прокатів усього, на руках, борг."""
+        client = self._get_client(client_id)
+        rentals = self.db.list_rentals(client_id=client_id)
+        return ClientSummary(client, len(rentals),
+                             sum(1 for r in rentals if r.is_active()),
+                             self.unpaid_total(client_id))
 
     # --- редагування і видалення (День 8) ---
 
@@ -397,9 +537,7 @@ class RentalService:
 
     def active_rentals(self, client_id):
         """Прокати клієнта, які ще не закриті («Видано» або «Прострочено»)."""
-        return self.db.list_rentals(
-            client_id=client_id,
-            statuses=[RentalStatus.ISSUED, RentalStatus.OVERDUE])
+        return self.db.list_rentals(client_id=client_id, statuses=ACTIVE)
 
     def can_client_rent(self, client_id):
         """BR-04, BR-05: ValueError з причиною, якщо клієнту не можна видавати.
@@ -410,10 +548,9 @@ class RentalService:
         active = self.active_rentals(client_id)
         if any(r.status == RentalStatus.OVERDUE for r in active):
             raise ValueError("Відмова: у клієнта є прострочений прокат")  # BR-04
-        unpaid = self.db.list_fines(client_id=client_id, only_unpaid=True)
+        unpaid = self.unpaid_total(client_id)
         if unpaid:  # BR-04
-            total = sum(f.amount for f in unpaid)
-            raise ValueError(f"Відмова: у клієнта є несплачений штраф {total:.2f} грн")
+            raise ValueError(f"Відмова: у клієнта є несплачений штраф {unpaid:.2f} грн")
         if len(active) >= MAX_ACTIVE_RENTALS:  # BR-05
             raise ValueError(
                 f"Відмова: у клієнта вже {MAX_ACTIVE_RENTALS} активні прокати")
@@ -442,8 +579,7 @@ class RentalService:
         if game.available_copies <= 0:
             raise ValueError(f"Немає вільних примірників гри «{game.title}»")
         same_game = self.db.list_rentals(
-            client_id=client_id, game_id=game_id,
-            statuses=[RentalStatus.ISSUED, RentalStatus.OVERDUE])
+            client_id=client_id, game_id=game_id, statuses=ACTIVE)
         if same_game:  # BR-06
             raise ValueError(f"Клієнт ще не повернув цю гру («{game.title}»)")
         return game
@@ -499,10 +635,7 @@ class RentalService:
         Повертає IssueResult: прокат, назва гри, ПІБ, гра з новим залишком
         примірників і кількість активних прокатів клієнта.
         """
-        rows = self.db.rental_details(rental_id=rental_id)
-        if not rows:
-            raise ValueError(f"Прокат з ID {rental_id} не знайдено")
-        rental, game_title, client_name = rows[0]
+        rental, game_title, client_name = self._rental_row(rental_id)
         return IssueResult(
             rental=rental, game_title=game_title, client_name=client_name,
             game=self._get_game(rental.game_id),
@@ -677,17 +810,13 @@ class RentalService:
 
     def return_summary(self, rental_id):
         """Результат повернення, прочитаний з бази після збереження."""
-        rows = self.db.rental_details(rental_id=rental_id)
-        if not rows:
-            raise ValueError(f"Прокат з ID {rental_id} не знайдено")
-        rental, game_title, client_name = rows[0]
-        unpaid = self.db.list_fines(client_id=rental.client_id, only_unpaid=True)
+        rental, game_title, client_name = self._rental_row(rental_id)
         return ReturnResult(
             rental=rental, game_title=game_title, client_name=client_name,
             game=self._get_game(rental.game_id),
             fine=self.db.get_fine_by_rental(rental_id),
             active_count=len(self.active_rentals(rental.client_id)),
-            unpaid_total=round(sum(f.amount for f in unpaid), 2),
+            unpaid_total=self.unpaid_total(rental.client_id),
         )
 
     def check_overdue(self, today=None):
@@ -712,6 +841,31 @@ class RentalService:
         self.check_overdue(today)
         return self.db.list_rentals(statuses=[RentalStatus.OVERDUE])
 
+    def overdue_report(self, today=None):
+        """Пункт меню 5: прострочені прокати, найдовше прострочення першим.
+
+        Для кожного: клієнт (щоб зателефонувати), днів прострочення і
+        штраф за тарифом, який сервіс застосує, якщо гру повернуть сьогодні.
+        """
+        today = today or date.today()
+        items = []
+        for rental in self.overdue_rentals(today):
+            preview = self.fine_preview(rental.id, today)
+            items.append(OverdueItem(
+                rental=rental, game_title=preview.game.title,
+                client=preview.client, days_overdue=preview.days_overdue,
+                fine_amount=preview.amount, tariff=preview.strategy.NAME))
+        items.sort(key=lambda item: (-item.days_overdue, item.rental.id))
+        return items
+
+    def statistics(self, today=None):
+        """Пункт меню 9: зведені показники з бази (статуси вже актуальні)."""
+        today = today or date.today()
+        expected = sum(item.fine_amount for item in self.overdue_report(today))
+        return Statistics(on_date=today, **self.db.statistics(),
+                          overdue_fines_expected=round(expected, 2),
+                          top_games=self.db.top_games())
+
     def pay_fine(self, fine_id, pay_date=None):
         """UC-06. Сплатити штраф (повторна оплата неможлива)."""
         fine = self.db.get_fine(fine_id)
@@ -727,6 +881,14 @@ class RentalService:
                 status_from=rental.status, status_to=rental.status,
                 amount=fine.amount, note=f"штраф #{fine.id}"))
         return fine
+
+    def payment_summary(self, fine_id):
+        """Після оплати: штраф з бази і скільки ще винен клієнт."""
+        fine = self.db.get_fine(fine_id)
+        if fine is None:
+            raise ValueError(f"Штраф з ID {fine_id} не знайдено")
+        rental, _, client_name = self._rental_row(fine.rental_id)
+        return PaymentResult(fine, client_name, self.unpaid_total(rental.client_id))
 
     # --- стани прокату (День 11) ---
 
@@ -768,10 +930,7 @@ class RentalService:
         """Стан прокату: поточний, дозволені й заборонені переходи, історія."""
         today = today or date.today()
         self.check_overdue(today)
-        rows = self.db.rental_details(rental_id=rental_id)
-        if not rows:
-            raise ValueError(f"Прокат з ID {rental_id} не знайдено")
-        rental, game_title, client_name = rows[0]
+        rental, game_title, client_name = self._rental_row(rental_id)
         history = [op for op, _, _ in self.db.operation_details(rental_id=rental_id)
                    if op.status_from != op.status_to]
         since = history[-1].op_date if history else rental.issue_date

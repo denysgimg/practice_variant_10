@@ -67,6 +67,19 @@ UPDATE status лише за дозволеним переходом, інакш�
 set_setting. У ній зберігається поточний тариф штрафу (fine_tariff),
 який вибирає адміністратор: патерн Strategy, docs/design-pattern.md.
 
+День 15: рефакторинг та інтеграційна перевірка (docs/integration-check.md).
+  * Прибрано методи, які обходили бізнес-правила і ніде не викликались:
+    delete_rental (видаляв прокат, не повертаючи гру на полицю, всупереч
+    BR-20), update_fine (міняв is_paid без перевірки повторної оплати і
+    без запису в історію) і search_games (стара назва того самого
+    пошуку, що й find_games).
+  * Однаковий SELECT з JOIN трьох таблиць у rental_details і find_rentals
+    винесено в константу RENTAL_DETAILS_SQL.
+  * Фільтр «можуть узяти гру» бере ліміт з models.MAX_ACTIVE_RENTALS
+    замість числа 3 у тексті SQL.
+  * statistics(): зведені показники для пункту меню 9 (COUNT, SUM,
+    GROUP BY), top_games(): найпопулярніші ігри.
+
 Тут немає бізнес-правил: «чи можна видати гру» вирішує services.py,
 а «чи правильні дані» перевіряють самі класи (validate).
 """
@@ -76,8 +89,9 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import date
 
-from models import (EMAIL_MAX_LEN, GENRE_MAX_LEN, INITIAL_STATUS, MAX_PLAYERS_LIMIT,
-                    NAME_MAX_LEN, NAME_MIN_LEN, PRICE_MAX, TRANSITIONS, Client,
+from models import (EMAIL_MAX_LEN, GENRE_MAX_LEN, INITIAL_STATUS,
+                    MAX_ACTIVE_RENTALS, MAX_PLAYERS_LIMIT, NAME_MAX_LEN,
+                    NAME_MIN_LEN, PRICE_MAX, TRANSITIONS, Client,
                     Fine, Game, Operation, OperationType, Rental, RentalStatus)
 
 DEFAULT_PATH = "rental.db"
@@ -89,7 +103,6 @@ DATA_ERROR = "Некоректні дані"  # День 12: префікс по
 BUSY_TIMEOUT = 5  # секунд чекати, якщо базу заблокувала інша програма
 
 # ---------- День 13: пошук, фільтрація, сортування ----------
-SEARCH_MAX_LEN = 50  # найдовший текст пошуку
 _APOSTROPHES = str.maketrans({"’": "'", "ʼ": "'", "`": "'", "‘": "'"})
 
 
@@ -172,7 +185,8 @@ CLIENT_STATES = {
                 "overdue_count > 0 OR debt > 0"),
     "no_rentals": ("ще не брали ігор", "rentals_count = 0"),
     "can_rent": ("можуть узяти гру зараз",
-                 "overdue_count = 0 AND debt = 0 AND active_count < 3"),  # BR-04, BR-05
+                 "overdue_count = 0 AND debt = 0 AND "
+                 f"active_count < {MAX_ACTIVE_RENTALS}"),  # BR-04, BR-05
 }
 RENTAL_SORTS = {
     "issue_date": ("дата видачі", "r.issue_date"),
@@ -182,6 +196,13 @@ RENTAL_SORTS = {
     "game": ("назва гри", "g.title COLLATE UKR"),
     "client": ("ПІБ клієнта", "c.full_name COLLATE UKR"),
 }
+# День 15: спільний SELECT для rental_details і find_rentals (був двічі).
+RENTAL_DETAILS_SQL = (
+    "SELECT r.*, g.title AS game_title, c.full_name AS client_name"
+    " FROM rentals r"
+    " JOIN games g ON g.id = r.game_id"
+    " JOIN clients c ON c.id = r.client_id"
+    " WHERE 1 = 1")
 NULLABLE_SORTS = {"r.return_date"}  # порожні значення завжди в кінці списку
 
 
@@ -709,17 +730,6 @@ class Database:
         rows = self._query(sql + f" ORDER BY {order_by}")  # order_by перевірено вище
         return [self._row_to_game(r) for r in rows]
 
-    def search_games(self, text="", genre=None, players=None, only_available=False,
-                     order_by="title"):
-        """Сумісність з Днями 6–12: ігри без кількості прокатів (див. find_games)."""
-        sort = {"price_per_day": "price", "age_limit": "age"}.get(order_by, order_by)
-        if sort == "genre":
-            sort = "title"
-        rows = self.find_games(text=text, genre=genre, players=players,
-                               state="available" if only_available else None,
-                               sort=sort)
-        return [game for game, _ in rows]
-
     def list_genres(self):
         """Жанри (категорії) каталогу без повторів: SELECT DISTINCT (День 13)."""
         rows = self._query("SELECT DISTINCT genre FROM games ORDER BY genre COLLATE UKR")
@@ -908,17 +918,6 @@ class Database:
              *[s.name for s in allowed_from]),
         ).rowcount
 
-    def delete_rental(self, rental_id):
-        """DELETE FROM rentals (з історією операцій). Прокат зі штрафом база не видалить."""
-        try:
-            self._execute("DELETE FROM operations WHERE rental_id = ?", (rental_id,))
-            return self._execute("DELETE FROM rentals WHERE id = ?",
-                                 (rental_id,)).rowcount
-        except DataError as error:
-            if error.kind == "foreign_key":
-                raise ValueError("Неможливо видалити: до прокату нараховано штраф") from None
-            raise
-
     def delete_client_history(self, client_id):
         """DELETE штрафів і прокатів клієнта (спочатку fines, потім rentals).
 
@@ -956,11 +955,7 @@ class Database:
 
         Повертає список пар (Rental, назва гри, ПІБ клієнта).
         """
-        sql = ("SELECT r.*, g.title AS game_title, c.full_name AS client_name"
-               " FROM rentals r"
-               " JOIN games g ON g.id = r.game_id"
-               " JOIN clients c ON c.id = r.client_id"
-               " WHERE 1 = 1")
+        sql = RENTAL_DETAILS_SQL
         params = []
         if rental_id is not None:
             sql += " AND r.id = ?"
@@ -983,11 +978,7 @@ class Database:
         Повертає список трійок (Rental, назва гри, ПІБ клієнта).
         """
         order = order_clause(RENTAL_SORTS, sort, descending, "r.id")
-        sql = ("SELECT r.*, g.title AS game_title, c.full_name AS client_name"
-               " FROM rentals r"
-               " JOIN games g ON g.id = r.game_id"
-               " JOIN clients c ON c.id = r.client_id"
-               " WHERE 1 = 1")
+        sql = RENTAL_DETAILS_SQL
         params = []
         if text:
             conditions = ["ulower(g.title) LIKE ulower(?) ESCAPE '\\'",
@@ -1032,10 +1023,6 @@ class Database:
         rows = self._query("SELECT * FROM fines WHERE id = ?", (fine_id,))
         return self._row_to_fine(rows[0]) if rows else None
 
-    def update_fine(self, fine):
-        return self._execute("UPDATE fines SET is_paid = ? WHERE id = ?",
-                             (int(fine.is_paid), fine.id)).rowcount
-
     def mark_fine_paid(self, fine_id):
         """Сплатити штраф, тільки якщо він ще не сплачений (0 = уже сплачено)."""
         return self._execute("UPDATE fines SET is_paid = 1 WHERE id = ? AND is_paid = 0",
@@ -1055,6 +1042,51 @@ class Database:
             sql += " AND f.is_paid = 0"
         rows = self._query(sql + " ORDER BY f.id", params)
         return [self._row_to_fine(r) for r in rows]
+
+    # ---------- статистика (День 15, пункт меню 9) ----------
+
+    def statistics(self):
+        """Зведені показники одним набором агрегатних запитів.
+
+        Повертає словник: ігри (позиції, активні, примірники, видано),
+        клієнти, прокати за статусами {RentalStatus: кількість}, виручка
+        за прокат (без скасованих), штрафи (усього, сплачено, борг).
+        """
+        games = self._query(
+            "SELECT COUNT(*) AS titles,"
+            " COALESCE(SUM(is_active), 0) AS active,"
+            " COALESCE(SUM(CASE WHEN is_active = 1 THEN total_copies END), 0) AS copies,"
+            " COALESCE(SUM(total_copies - available_copies), 0) AS rented"
+            " FROM games")[0]
+        clients = self._query("SELECT COUNT(*) FROM clients")[0][0]
+        by_status = {status: 0 for status in RentalStatus}
+        for row in self._query(
+                "SELECT status, COUNT(*) AS n FROM rentals GROUP BY status"):
+            by_status[RentalStatus[row["status"]]] = row["n"]
+        revenue = self._query(
+            "SELECT COALESCE(SUM(cost), 0) FROM rentals WHERE status != ?",
+            (RentalStatus.CANCELLED.name,))[0][0]
+        fines = self._query(
+            "SELECT COUNT(*) AS n, COALESCE(SUM(amount), 0) AS total,"
+            " COALESCE(SUM(CASE WHEN is_paid = 1 THEN amount END), 0) AS paid"
+            " FROM fines")[0]
+        return {
+            "game_titles": games["titles"], "active_titles": games["active"],
+            "copies": games["copies"], "rented_copies": games["rented"],
+            "clients": clients, "rentals_by_status": by_status,
+            "revenue": round(revenue, 2), "fines_count": fines["n"],
+            "fines_total": round(fines["total"], 2),
+            "fines_paid": round(fines["paid"], 2),
+        }
+
+    def top_games(self, limit=3):
+        """Найпопулярніші ігри: [(назва, кількість прокатів)], без скасованих."""
+        rows = self._query(
+            "SELECT g.title, COUNT(r.id) AS n FROM games g"
+            " JOIN rentals r ON r.game_id = g.id AND r.status != ?"
+            " GROUP BY g.id ORDER BY n DESC, g.title COLLATE UKR LIMIT ?",
+            (RentalStatus.CANCELLED.name, limit))
+        return [(r["title"], r["n"]) for r in rows]
 
     # ---------- історія операцій (День 10) ----------
 

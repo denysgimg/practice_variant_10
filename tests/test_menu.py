@@ -1,4 +1,4 @@
-"""Тести консольного меню (День 5, оновлено в Дні 7 і 13)."""
+"""Тести консольного меню (День 5, оновлено в Дні 7, 13 і 15)."""
 
 import io
 import unittest
@@ -7,10 +7,10 @@ from unittest.mock import patch
 
 import main
 from database import Database
-from main import NOT_IMPLEMENTED
 from services import RentalService
 
-NOT_READY_KEYS = ["5", "9"]  # пункти, які ще не реалізовано (7: День 13)
+# День 15: заглушок більше немає, пункти 5 і 9 реалізовано
+EMPTY_DB_ANSWERS = {"5": main.NO_OVERDUE, "9": "Статистика на "}
 
 
 def run_with_input(*answers):
@@ -23,15 +23,21 @@ def run_with_input(*answers):
 
 class MenuTest(unittest.TestCase):
     def test_menu_has_at_least_8_items(self):
-        self.assertGreaterEqual(len(main.build_menu(RentalService(Database(":memory:")))), 8)
+        db = Database(":memory:")
+        self.assertEqual(len(main.build_menu(RentalService(db))), 10)  # 1–10, усі робочі
+        db.close()
 
     def test_exit(self):
         output = run_with_input("0")
         self.assertIn("Роботу завершено", output)
 
-    def test_unfinished_items_show_placeholder(self):
-        output = run_with_input(*NOT_READY_KEYS, "0")
-        self.assertEqual(output.count(NOT_IMPLEMENTED), len(NOT_READY_KEYS))
+    def test_no_placeholders_left(self):
+        self.assertFalse(hasattr(main, "not_ready"))
+        self.assertFalse(hasattr(main, "NOT_IMPLEMENTED"))
+        for key, expected in EMPTY_DB_ANSWERS.items():
+            output = run_with_input(key, "0")
+            self.assertIn(expected, output, key)
+            self.assertNotIn("пізніше", output, key)
 
     def test_wrong_item(self):
         output = run_with_input("42", "abc", "", "0")
@@ -40,7 +46,8 @@ class MenuTest(unittest.TestCase):
 
     def test_repeated_choice(self):
         output = run_with_input("5", "5", "9", "5", "0")
-        self.assertEqual(output.count(NOT_IMPLEMENTED), 4)
+        self.assertEqual(output.count(main.NO_OVERDUE), 3)
+        self.assertEqual(output.count("Статистика на "), 1)
 
     def test_end_of_input_does_not_crash(self):
         out = io.StringIO()

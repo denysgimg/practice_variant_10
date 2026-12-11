@@ -192,10 +192,12 @@ class GameSearchTest(SearchTestCase):
         self.assertEqual(genres, sorted(set(genres), key=ukr_key))
         self.assertIn("Сімейна", genres)
 
-    def test_old_search_games_still_works(self):
-        self.assertEqual(self.db.search_games("дік")[0].title, "Діксіт")
+    def test_old_search_name_removed(self):
+        # День 15: дубль Database.search_games прибрано, лишився find_games
+        self.assertFalse(hasattr(self.db, "search_games"))
+        self.assertEqual(self.db.find_games("дік")[0][0].title, "Діксіт")
         self.assertTrue(all(g.is_available()
-                            for g in self.db.search_games(only_available=True)))
+                            for g, _ in self.db.find_games(state="available")))
 
 
 class ClientSearchTest(SearchTestCase):
