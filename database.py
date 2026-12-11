@@ -33,6 +33,21 @@ mark_fine_paid. Якщо умова не виконалась (прокат уж
 UPDATE status лише за дозволеним переходом, інакше RAISE(ABORT). Тобто
 заборонений перехід не пройде навіть повз Python-код (захист у базі).
 
+День 12: обробка помилок SQLite і валідація в самій базі (docs/validation.md).
+  * Будь-яка помилка sqlite3 (і OverflowError для завеликого числа)
+    перетворюється на DataError (підклас ValueError) з поясненням
+    українською і типом помилки kind: unique, check, foreign_key,
+    not_null, rule (тригер), locked, readonly, disk, schema, corrupt,
+    overflow. Тому програма показує повідомлення і не падає.
+  * Тригери перевірки даних (VALIDATION_RULES): довжина ПІБ, назви,
+    жанру, формат телефону й email, цілі числа, ціна до 10000, формат
+    дат і порядок дат прокату, вартість > 0. Разом з CHECK, NOT NULL,
+    UNIQUE і FOREIGN KEY вони не дають записати некоректні дані навіть
+    прямим SQL. Тригери додаються і в стару базу (IF NOT EXISTS).
+  * transaction() скасовує зміни при будь-якому перериванні (і Ctrl+C),
+    timeout=5 с на заблоковану базу, check_integrity() перевіряє файл
+    (PRAGMA quick_check, foreign_key_check) під час запуску.
+
 Тут немає бізнес-правил: «чи можна видати гру» вирішує services.py,
 а «чи правильні дані» перевіряють самі класи (validate).
 """
@@ -41,13 +56,73 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import date
 
-from models import (INITIAL_STATUS, TRANSITIONS, Client, Fine, Game, Operation,
-                    OperationType, Rental, RentalStatus)
+from models import (EMAIL_MAX_LEN, GENRE_MAX_LEN, INITIAL_STATUS, MAX_PLAYERS_LIMIT,
+                    NAME_MAX_LEN, NAME_MIN_LEN, PRICE_MAX, TRANSITIONS, Client,
+                    Fine, Game, Operation, OperationType, Rental, RentalStatus)
 
 DEFAULT_PATH = "rental.db"
 TABLES = ("clients", "games", "rentals", "fines", "operations")  # дані
 RULE_TABLES = ("status_transitions",)  # День 11: правила переходів станів
 STATE_ERROR = "Недопустимий перехід стану прокату"
+DATA_ERROR = "Некоректні дані"  # День 12: префікс повідомлень тригерів перевірки
+BUSY_TIMEOUT = 5  # секунд чекати, якщо базу заблокувала інша програма
+
+
+class DataError(ValueError):
+    """День 12: помилка бази даних, перекладена для користувача.
+
+    kind: тип помилки (unique, check, foreign_key, not_null, rule, locked,
+    readonly, disk, schema, corrupt, overflow, other). Підклас ValueError,
+    тому всі місця, що вже ловлять ValueError, показують її як звичайну
+    відмову, а дані не змінюються (транзакція відкочується).
+    """
+
+    def __init__(self, message, kind="other"):
+        super().__init__(message)
+        self.kind = kind
+
+
+def explain_sqlite_error(error):
+    """sqlite3.Error / OverflowError -> DataError з поясненням українською."""
+    text = str(error)
+    if isinstance(error, OverflowError):
+        return DataError("Число завелике для бази даних (SQLite INTEGER "
+                         "до 9 223 372 036 854 775 807)", "overflow")
+    if isinstance(error, sqlite3.IntegrityError):
+        detail = text.split(": ", 1)[-1]
+        if STATE_ERROR in text or DATA_ERROR in text:
+            return DataError(f"База даних відхилила зміну: {text}", "rule")
+        if text.startswith("UNIQUE"):
+            return DataError(f"База даних відхилила зміну: значення {detail} "
+                             f"уже є в іншому записі (UNIQUE)", "unique")
+        if text.startswith("CHECK"):
+            return DataError(f"База даних відхилила зміну: значення не пройшло "
+                             f"перевірку CHECK ({detail})", "check")
+        if text.startswith("FOREIGN KEY"):
+            return DataError("База даних відхилила зміну: посилання на "
+                             "неіснуючий запис або на запис є посилання "
+                             "(FOREIGN KEY)", "foreign_key")
+        if text.startswith("NOT NULL"):
+            return DataError(f"База даних відхилила зміну: не заповнено "
+                             f"обов'язкове поле {detail} (NOT NULL)", "not_null")
+        return DataError(f"База даних відхилила зміну: {text}", "rule")
+    lower = text.lower()
+    if isinstance(error, sqlite3.OperationalError):
+        if "locked" in lower or "busy" in lower:
+            return DataError("Базу даних заблоковано іншою програмою. Закрийте її "
+                             "і повторіть дію", "locked")
+        if "readonly" in lower or "read-only" in lower:
+            return DataError("Файл бази даних доступний лише для читання", "readonly")
+        if "disk" in lower or "full" in lower or "unable to open" in lower:
+            return DataError(f"Не вдалося записати або відкрити файл бази ({text})",
+                             "disk")
+        if "no such" in lower:
+            return DataError(f"Структура бази даних пошкоджена ({text})", "schema")
+    if isinstance(error, sqlite3.DatabaseError) and (
+            "not a database" in lower or "malformed" in lower):
+        return DataError("Файл бази даних пошкоджений або не є базою SQLite",
+                         "corrupt")
+    return DataError(f"Помилка бази даних: {text}", "other")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS clients (
@@ -131,6 +206,64 @@ BEGIN
 END;
 """
 
+# День 12: тригери перевірки даних (валідація в самій базі, docs/validation.md).
+# Кожне правило: (назва, таблиця, умова ПОМИЛКИ, повідомлення). З кожного
+# правила створюються 2 тригери: BEFORE INSERT і BEFORE UPDATE.
+_ISO_DATE = "date({0}) IS NOT {0}"  # дата не у форматі РРРР-ММ-ДД або неіснуюча
+VALIDATION_RULES = [
+    ("name", "clients",
+     f"length(trim(NEW.full_name)) NOT BETWEEN {NAME_MIN_LEN} AND {NAME_MAX_LEN}",
+     f"ПІБ має містити від {NAME_MIN_LEN} до {NAME_MAX_LEN} символів"),
+    ("phone", "clients",
+     "NEW.phone NOT GLOB '+380" + "[0-9]" * 9 + "'",
+     "телефон має бути у форматі +380XXXXXXXXX"),
+    ("email", "clients",
+     f"NEW.email IS NOT NULL AND (NEW.email NOT LIKE '%_@_%._%'"
+     f" OR instr(NEW.email, ' ') > 0 OR length(NEW.email) > {EMAIL_MAX_LEN})",
+     "email має містити @ і крапку в домені, без пробілів"),
+    ("title", "games",
+     f"length(trim(NEW.title)) NOT BETWEEN {NAME_MIN_LEN} AND {NAME_MAX_LEN}"
+     f" OR length(trim(NEW.genre)) NOT BETWEEN {NAME_MIN_LEN} AND {GENRE_MAX_LEN}",
+     f"назва має містити від {NAME_MIN_LEN} до {NAME_MAX_LEN}, жанр від "
+     f"{NAME_MIN_LEN} до {GENRE_MAX_LEN} символів"),
+    ("integers", "games",
+     "typeof(NEW.min_players) <> 'integer' OR typeof(NEW.max_players) <> 'integer'"
+     " OR typeof(NEW.age_limit) <> 'integer' OR typeof(NEW.total_copies) <> 'integer'"
+     " OR typeof(NEW.available_copies) <> 'integer'"
+     f" OR NEW.max_players > {MAX_PLAYERS_LIMIT}",
+     f"кількості мають бути цілими числами, гравців не більше {MAX_PLAYERS_LIMIT}"),
+    ("price", "games",
+     f"typeof(NEW.price_per_day) NOT IN ('integer', 'real')"
+     f" OR NEW.price_per_day > {PRICE_MAX}",
+     f"ціна має бути числом від 0 до {PRICE_MAX:.0f} грн"),
+    ("dates", "rentals",
+     _ISO_DATE.format("NEW.issue_date") + " OR " + _ISO_DATE.format("NEW.due_date")
+     + " OR (NEW.return_date IS NOT NULL AND "
+     + _ISO_DATE.format("NEW.return_date") + ")",
+     "дати прокату мають бути у форматі РРРР-ММ-ДД"),
+    ("period", "rentals",
+     "NEW.due_date <= NEW.issue_date OR NEW.return_date < NEW.issue_date"
+     " OR typeof(NEW.cost) NOT IN ('integer', 'real') OR NEW.cost <= 0",
+     "строк і повернення не можуть бути раніше видачі, вартість більше 0"),
+]
+
+
+def _validation_triggers():
+    parts = []
+    for name, table, bad, message in VALIDATION_RULES:
+        for event in ("INSERT", "UPDATE"):
+            parts.append(
+                f"CREATE TRIGGER IF NOT EXISTS {table}_check_{name}_{event.lower()}\n"
+                f"BEFORE {event} ON {table}\n"
+                f"WHEN {bad}\n"
+                f"BEGIN\n"
+                f"    SELECT RAISE(ABORT, '{DATA_ERROR}: {message}');\n"
+                f"END;\n")
+    return "\n".join(parts)
+
+
+VALIDATION_TRIGGERS = _validation_triggers()
+
 # Таблиця rentals без імені: для оновлення старої бази (див. migrate_rentals_status)
 _RENTALS_COLUMNS = SCHEMA.split("CREATE TABLE IF NOT EXISTS rentals")[1].split(";")[0]
 
@@ -147,12 +280,19 @@ class Database:
     """Доступ до SQLite: з'єднання, таблиці, CRUD для 4 класів."""
 
     def __init__(self, path=DEFAULT_PATH):
+        """Відкриває (або створює) базу. Файл не відкривається: DataError."""
         self.path = path
-        self.connection = sqlite3.connect(path)
-        self.connection.row_factory = sqlite3.Row
-        self.connection.execute("PRAGMA foreign_keys = ON")
+        self.connection = None
         self._in_transaction = False
-        self.create_tables()
+        try:
+            self.connection = sqlite3.connect(path, timeout=BUSY_TIMEOUT)
+            self.connection.row_factory = sqlite3.Row
+            self.connection.execute("PRAGMA foreign_keys = ON")
+            self.create_tables()
+        except sqlite3.Error as error:
+            if self.connection is not None:
+                self.connection.close()
+            raise explain_sqlite_error(error) from error
 
     # ---------- службові методи ----------
 
@@ -161,6 +301,33 @@ class Database:
         self.connection.commit()
         self.migrate_rentals_status()
         self.create_state_rules()
+        self.create_validation_rules()
+
+    def create_validation_rules(self):
+        """День 12: тригери перевірки даних (VALIDATION_RULES), IF NOT EXISTS."""
+        self.connection.executescript(VALIDATION_TRIGGERS)
+        self.connection.commit()
+
+    def trigger_names(self):
+        """Назви тригерів у файлі бази (для перевірки схеми)."""
+        rows = self._query("SELECT name FROM sqlite_master WHERE type = 'trigger'"
+                           " ORDER BY name")
+        return [r["name"] for r in rows]
+
+    def check_integrity(self):
+        """День 12: перевірка файлу бази. Повертає список проблем ([] = усе гаразд).
+
+        PRAGMA quick_check: структура файлу; PRAGMA foreign_key_check:
+        записи, що посилаються на неіснуючі рядки інших таблиць.
+        """
+        problems = []
+        result = self._query("PRAGMA quick_check")[0][0]
+        if result != "ok":
+            problems.append(f"файл бази: {result}")
+        for row in self._query("PRAGMA foreign_key_check"):
+            problems.append(f"таблиця {row[0]}, запис {row[1]}: посилання на "
+                            f"неіснуючий запис у таблиці {row[2]}")
+        return problems
 
     def create_state_rules(self):
         """День 11: таблиця дозволених переходів і тригери перевірки стану.
@@ -222,7 +389,8 @@ class Database:
                 for t in TABLES}
 
     def close(self):
-        self.connection.close()
+        if self.connection is not None:
+            self.connection.close()
 
     @contextmanager
     def transaction(self):
@@ -231,25 +399,30 @@ class Database:
         try:
             yield
             self.connection.commit()
-        except Exception:
+        except BaseException:  # День 12: і Ctrl+C посеред транзакції
             self.connection.rollback()
             raise
         finally:
             self._in_transaction = False
 
     def _execute(self, sql, params=()):
+        """Зміна даних. Будь-яка помилка SQLite -> DataError (День 12)."""
         try:
             cursor = self.connection.execute(sql, params)
-        except sqlite3.IntegrityError as error:
-            if STATE_ERROR in str(error):  # тригер стану (День 11)
-                raise ValueError(f"База даних відхилила зміну: {error}") from None
-            raise
-        if not self._in_transaction:
-            self.connection.commit()
+            if not self._in_transaction:
+                self.connection.commit()
+        except (sqlite3.Error, OverflowError) as error:
+            if not self._in_transaction:
+                self.connection.rollback()
+            raise explain_sqlite_error(error) from error
         return cursor
 
     def _query(self, sql, params=()):
-        return self.connection.execute(sql, params).fetchall()
+        """Читання даних. Помилка SQLite або завелике число -> DataError."""
+        try:
+            return self.connection.execute(sql, params).fetchall()
+        except (sqlite3.Error, OverflowError) as error:
+            raise explain_sqlite_error(error) from error
 
     # ---------- рядок таблиці -> об'єкт ----------
 
@@ -359,8 +532,10 @@ class Database:
         """DELETE FROM games. Гру, на яку посилаються прокати, база не видалить."""
         try:
             return self._execute("DELETE FROM games WHERE id = ?", (game_id,)).rowcount
-        except sqlite3.IntegrityError:
-            raise ValueError("Неможливо видалити: у гри є прокати") from None
+        except DataError as error:
+            if error.kind == "foreign_key":
+                raise ValueError("Неможливо видалити: у гри є прокати") from None
+            raise
 
     def count_rentals(self, client_id=None, game_id=None):
         """Скільки прокатів (усіх статусів) у клієнта або гри: SELECT COUNT(*)."""
@@ -416,13 +591,20 @@ class Database:
                 (client.full_name, client.phone, client.email,
                  _from_date(client.registered_at)),
             )
-        except sqlite3.IntegrityError:
-            raise ValueError("Клієнт з таким телефоном уже існує") from None
+        except DataError as error:
+            if error.kind == "unique":
+                raise ValueError("Клієнт з таким телефоном уже існує") from None
+            raise
         client.id = cursor.lastrowid
         return client
 
     def get_client(self, client_id):
         rows = self._query("SELECT * FROM clients WHERE id = ?", (client_id,))
+        return self._row_to_client(rows[0]) if rows else None
+
+    def get_client_by_phone(self, phone):
+        """Клієнт з таким телефоном або None (День 12: перевірка до збереження)."""
+        rows = self._query("SELECT * FROM clients WHERE phone = ?", (phone,))
         return self._row_to_client(rows[0]) if rows else None
 
     def update_client(self, client):
@@ -432,16 +614,20 @@ class Database:
                 "UPDATE clients SET full_name = ?, phone = ?, email = ? WHERE id = ?",
                 (client.full_name, client.phone, client.email, client.id),
             ).rowcount
-        except sqlite3.IntegrityError:
-            raise ValueError("Клієнт з таким телефоном уже існує") from None
+        except DataError as error:
+            if error.kind == "unique":
+                raise ValueError("Клієнт з таким телефоном уже існує") from None
+            raise
 
     def delete_client(self, client_id):
         """DELETE FROM clients. Клієнта, на якого посилаються прокати, база не видалить."""
         try:
             return self._execute("DELETE FROM clients WHERE id = ?",
                                  (client_id,)).rowcount
-        except sqlite3.IntegrityError:
-            raise ValueError("Неможливо видалити: у клієнта є прокати") from None
+        except DataError as error:
+            if error.kind == "foreign_key":
+                raise ValueError("Неможливо видалити: у клієнта є прокати") from None
+            raise
 
     def list_clients(self, order_by="full_name"):
         if order_by not in ("full_name", "id"):
@@ -500,8 +686,10 @@ class Database:
             self._execute("DELETE FROM operations WHERE rental_id = ?", (rental_id,))
             return self._execute("DELETE FROM rentals WHERE id = ?",
                                  (rental_id,)).rowcount
-        except sqlite3.IntegrityError:
-            raise ValueError("Неможливо видалити: до прокату нараховано штраф") from None
+        except DataError as error:
+            if error.kind == "foreign_key":
+                raise ValueError("Неможливо видалити: до прокату нараховано штраф") from None
+            raise
 
     def delete_client_history(self, client_id):
         """DELETE штрафів і прокатів клієнта (спочатку fines, потім rentals).

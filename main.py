@@ -27,15 +27,30 @@
      переходи з причиною, історія змін стану. Можна спробувати перевести
      прокат в інший стан: заборонений перехід відхиляється, дозволений
      виконується звичайною операцією (повернення або скасування).
+День 12: валідація введених даних і обробка помилок (docs/validation.md).
+  Кожне поле перевіряється одразу після введення (тип, порожнє значення,
+  діапазон, формат), при помилці програма пояснює її і питає це поле
+  ще раз, решта форми не втрачається. ID від 1 до 999 999 999, числа
+  тільки цифрами (без «1e3», «nan», «1_000»), ціна до 10000 грн з
+  2 знаками після коми, дата лише РРРР-ММ-ДД, телефон приводиться до
+  +380XXXXXXXXX і перевіряється на унікальність ще до збереження.
+  run_action: будь-яка помилка в пункті меню (ValueError, помилка
+  SQLite, непередбачена помилка) показується повідомленням, дія
+  переривається без змін у базі, програма продовжує роботу.
+  Непередбачені помилки записуються у файл errors.log.
 Дані зберігаються в SQLite (rental.db) і залишаються після перезапуску.
 Пункти 5, 7 і 9 ще заглушки, їх буде зроблено на наступних днях.
 Будь-яке введення можна скасувати: «-» і Enter (або Ctrl+C).
 """
 
-from datetime import date
+import re
+import traceback
+from datetime import date, datetime
 
-from database import Database
-from models import Client, Game, RentalStatus
+from database import Database, DataError
+from models import (GENRE_MAX_LEN, PRICE_MAX, Client, Game, RentalStatus,
+                    check_email, check_phone, check_price, check_text,
+                    normalize_phone)
 from services import (ACTIVE, CANCEL_PERIOD_DAYS, MAX_ACTIVE_RENTALS, MAX_DAYS,
                       MIN_DAYS, RentalService)
 
@@ -61,6 +76,12 @@ NO_UNPAID_FINES = "Несплачених штрафів немає."
 EMPTY_OPERATIONS = "Історія операцій порожня."
 STATE_NOT_CHANGED = "Стан не змінено."
 STATES = list(RentalStatus)  # номер у меню вибору стану: 1..4
+MAX_ID = 999_999_999  # День 12: ID більші за це не шукаємо (SQLite INTEGER)
+ERROR_LOG = "errors.log"
+INT_PATTERN = re.compile(r"-?[0-9]+")  # лише цифри ASCII (без «1_000», «٣»)
+PRICE_PATTERN = re.compile(r"-?[0-9]+(\.[0-9]{1,2})?")  # 50, 50.5, 50.55
+DATE_PATTERN = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")  # РРРР-ММ-ДД
+DB_ERROR_TAIL = "Дію скасовано, дані не змінено."
 
 
 class Cancelled(Exception):
@@ -86,34 +107,54 @@ def read(prompt):
     return text
 
 
-def ask_text(prompt, required=True, default=None):
-    """Рядок без пробілів по краях. Обов'язкове поле питає, поки не введуть.
+def ask_text(prompt, required=True, default=None, check=None, normalize=None):
+    """Рядок без зайвих пробілів. Обов'язкове поле питає, поки не введуть.
 
     default: значення, яке повертається на порожній Enter (для редагування).
+    normalize: перетворення введеного (наприклад, телефону) перед перевіркою.
+    check: функція перевірки, яка кидає ValueError; тоді поле питається
+    ще раз з поясненням помилки (День 12).
     """
     while True:
-        value = read(prompt)
+        value = " ".join(read(prompt).split())  # кілька пробілів -> один
         if not value and default is not None:
             return default
-        if value or not required:
-            return value
-        print("  Помилка: поле не може бути порожнім.")
+        if not value:
+            if not required:
+                return value
+            print("  Помилка: поле не може бути порожнім.")
+            continue
+        if normalize is not None:
+            value = normalize(value)
+        if check is not None:
+            try:
+                check(value)
+            except ValueError as error:
+                print(f"  Помилка: {reason(error)}. Спробуйте ще раз.")
+                continue
+        return value
 
 
 def ask_int(prompt, low=None, high=None, default=None):
     """Ціле число в межах [low, high]. При помилці питає ще раз.
 
     default: значення на порожній Enter (якщо воно в межах).
+    Приймаються лише цифри (і мінус): «2.5», «1e3», «1_000», «два» відхиляються.
     """
     while True:
         text = read(prompt)
         if not text and default is not None:
             text = str(default)
-        try:
-            value = int(text)
-        except ValueError:
+        if not text:
+            print("  Помилка: нічого не введено, потрібне ціле число.")
+            continue
+        if not INT_PATTERN.fullmatch(text):
             print(f"  Помилка: «{text}» не є цілим числом.")
             continue
+        if len(text) > 12:  # інакше OverflowError у SQLite
+            print(f"  Помилка: число {text[:12]}… занадто велике.")
+            continue
+        value = int(text)
         if low is not None and value < low:
             print(f"  Помилка: число має бути не менше {low}.")
             continue
@@ -123,19 +164,32 @@ def ask_int(prompt, low=None, high=None, default=None):
         return value
 
 
+def ask_id(prompt):
+    """ID запису: ціле число від 1 до MAX_ID (День 12)."""
+    return ask_int(prompt, 1, MAX_ID)
+
+
 def ask_price(prompt, default=None):
-    """Додатне число (кома або крапка: 50,5 або 50.5). default: на порожній Enter."""
+    """Ціна: число > 0, до PRICE_MAX, до 2 знаків після коми (50,5 або 50.5).
+
+    «nan», «inf», «1e3», від'ємні і дуже великі числа відхиляються.
+    default: на порожній Enter.
+    """
     while True:
         text = read(prompt).replace(",", ".")
         if not text and default is not None:
             return default
-        try:
-            value = float(text)
-        except ValueError:
-            print(f"  Помилка: «{text}» не є числом.")
+        if not PRICE_PATTERN.fullmatch(text):
+            print(f"  Помилка: «{text}» не є ціною. Приклад: 50 або 49.99.")
             continue
+        value = float(text)
         if value <= 0:
             print("  Помилка: ціна має бути більшою за 0.")
+            continue
+        try:
+            check_price(value)  # > 0 і не більше PRICE_MAX
+        except ValueError as error:
+            print(f"  Помилка: {reason(error)}.")
             continue
         return round(value, 2)
 
@@ -158,7 +212,9 @@ def ask_date(prompt, low=None, high=None, default=None):
         if not text and default is not None:
             return default
         try:
-            value = date.fromisoformat(text)
+            if not DATE_PATTERN.fullmatch(text):  # «20261210», «10.12.2026»
+                raise ValueError
+            value = date.fromisoformat(text)  # «2026-02-30» теж ValueError
         except ValueError:
             print(f"  Помилка: «{text}» не є датою. Формат дати: РРРР-ММ-ДД.")
             continue
@@ -180,6 +236,45 @@ def print_list(title, items, empty_message):
     return "\n".join(lines)
 
 
+def reason(error):
+    """Текст помилки без крапки в кінці (далі в повідомленні йде своя крапка)."""
+    return str(error).rstrip(".")
+
+
+def log_error(error):
+    """Непередбачена помилка: повний traceback у файл errors.log (День 12)."""
+    try:
+        with open(ERROR_LOG, "a", encoding="utf-8") as log:
+            log.write(f"--- {datetime.now().isoformat(timespec='seconds')} ---\n")
+            log.write("".join(traceback.format_exception(error)))
+    except OSError:
+        pass  # журнал не записався: не причина зупиняти програму
+
+
+def run_action(action):
+    """Виконує дію меню і повертає текст результату. Програма не падає (День 12).
+
+    Cancelled: користувач скасував введення.
+    DataError: помилка SQLite (заблоковано, пошкоджено, обмеження таблиці).
+    ValueError: порушено правило, яке не перехопила сама дія.
+    Інша помилка: повідомлення + запис у errors.log.
+    У всіх випадках транзакція вже відкочена (Database.transaction),
+    тому дані в базі не змінюються.
+    """
+    try:
+        return action()
+    except Cancelled:
+        return CANCELLED
+    except DataError as error:
+        return f"Помилка бази даних: {reason(error)}. {DB_ERROR_TAIL}"
+    except ValueError as error:
+        return f"Помилка: {reason(error)}. {DB_ERROR_TAIL}"
+    except Exception as error:  # noqa: BLE001 - остання лінія захисту
+        log_error(error)
+        return (f"Непередбачена помилка ({type(error).__name__}): {reason(error)}. "
+                f"{DB_ERROR_TAIL} Програма продовжує роботу, подробиці в {ERROR_LOG}.")
+
+
 def run_submenu(title, items):
     """Підменю: номер -> (назва, функція). Повертається в головне меню по «0»."""
     first = True
@@ -194,12 +289,38 @@ def run_submenu(title, items):
         if choice == EXIT_CHOICE:
             return None
         if choice in items:
-            try:
-                print(items[choice][1]())
-            except Cancelled:
-                print(CANCELLED)
+            print(run_action(items[choice][1]))
+        elif not choice:
+            print(f"Помилка: нічого не введено. Введіть число від 0 до {len(items)}.")
         else:
             print(f"Помилка: дії «{choice}» немає. Введіть число від 0 до {len(items)}.")
+
+
+# ---------- перевірки полів (День 12, правила з models.py) ----------
+
+def check_title(value):
+    check_text(value, "Назва гри")
+
+
+def check_genre(value):
+    check_text(value, "Жанр", max_len=GENRE_MAX_LEN)
+
+
+def check_full_name(value):
+    check_text(value, "ПІБ")
+    if any(ch.isdigit() for ch in value):
+        raise ValueError("ПІБ: не може містити цифри")
+
+
+def phone_checker(service, client_id=None):
+    """Перевірка телефону: формат (BR-17) і унікальність ще до збереження."""
+    def check(value):
+        check_phone(value)
+        other = service.db.get_client_by_phone(value)
+        if other is not None and other.id != client_id:
+            raise ValueError(f"телефон {value} уже має клієнт [{other.id}] "
+                             f"{other.full_name}")
+    return check
 
 
 # ---------- ігри ----------
@@ -210,23 +331,23 @@ def list_games(service):
 
 def add_game(service):
     print(f"Нова гра (поля з * обов'язкові) {CANCEL_HINT}:")
-    title = ask_text("  * Назва: ")
-    genre = ask_text("  * Жанр: ")
+    title = ask_text("  * Назва (2–100 символів): ", check=check_title)
+    genre = ask_text(f"  * Жанр (2–{GENRE_MAX_LEN} символів): ", check=check_genre)
     min_players = ask_int("  * Мінімум гравців (1–20): ", 1, 20)
     max_players = ask_int(f"  * Максимум гравців ({min_players}–20): ", min_players, 20)
     age_limit = ask_int("  * Вік від (0–18): ", 0, 18)
-    price = ask_price("  * Ціна за день, грн: ")
+    price = ask_price(f"  * Ціна за день, грн (до {PRICE_MAX:.0f}): ")
     copies = ask_int("  * Кількість примірників (1–50): ", 1, 50)
     game = Game(title, genre, min_players, max_players, age_limit, price, copies)
     try:
         service.add_game(game)  # validate() + INSERT INTO games
     except ValueError as error:
-        return f"Помилка: {error}. Гру не збережено."
+        return f"Помилка: {reason(error)}. Гру не збережено."
     return f"Гру додано, ID = {game.id}:\n  {game}"
 
 
 def show_game(service):
-    game_id = ask_int("ID гри: ", 1)
+    game_id = ask_id("ID гри: ")
     game = service.db.get_game(game_id)
     if game is None:
         return f"Гру з ID {game_id} не знайдено."
@@ -234,15 +355,17 @@ def show_game(service):
 
 
 def edit_game(service):
-    game_id = ask_int("ID гри для редагування: ", 1)
+    game_id = ask_id("ID гри для редагування: ")
     game = service.db.get_game(game_id)  # спочатку знаходимо об'єкт
     if game is None:
         return f"Гру з ID {game_id} не знайдено."
     rented = game.rented_copies()
     print(f"Гра:\n  {game}")
     print(f"Нові значення {KEEP_HINT}:")
-    title = ask_text(f"  Назва [{game.title}]: ", default=game.title)
-    genre = ask_text(f"  Жанр [{game.genre}]: ", default=game.genre)
+    title = ask_text(f"  Назва [{game.title}]: ", default=game.title,
+                     check=check_title)
+    genre = ask_text(f"  Жанр [{game.genre}]: ", default=game.genre,
+                     check=check_genre)
     min_players = ask_int(f"  Мінімум гравців (1–20) [{game.min_players}]: ", 1, 20,
                           default=game.min_players)
     max_players = ask_int(f"  Максимум гравців ({min_players}–20) [{game.max_players}]: ",
@@ -262,12 +385,12 @@ def edit_game(service):
     try:
         updated = service.update_game(game_id, *new)  # validate() + UPDATE games
     except ValueError as error:
-        return f"Помилка: {error}. Зміни не збережено."
+        return f"Помилка: {reason(error)}. Зміни не збережено."
     return f"Зміни збережено.\n  Було:  {game}\n  Стало: {updated}"
 
 
 def delete_game(service):
-    game_id = ask_int("ID гри для видалення: ", 1)
+    game_id = ask_id("ID гри для видалення: ")
     game = service.db.get_game(game_id)
     if game is None:
         return f"Гру з ID {game_id} не знайдено."
@@ -275,7 +398,7 @@ def delete_game(service):
     try:
         action = service.game_delete_check(game_id)  # BR-12
     except ValueError as error:
-        return f"Помилка: {error} (видано {game.rented_copies()} прим.)."
+        return f"Помилка: {reason(error)} (видано {game.rented_copies()} прим.)."
     if action == "delete":
         if not ask_yes_no(f"Видалити гру «{game.title}» назавжди?"):
             return NOT_CONFIRMED
@@ -311,19 +434,21 @@ def list_clients(service):
 
 def add_client(service):
     print(f"Новий клієнт (поля з * обов'язкові) {CANCEL_HINT}:")
-    full_name = ask_text("  * ПІБ: ")
-    phone = ask_text("  * Телефон (+380XXXXXXXXX): ")
-    email = ask_text("    Email (Enter, щоб пропустити): ", required=False)
+    full_name = ask_text("  * ПІБ (2–100 символів): ", check=check_full_name)
+    phone = ask_text("  * Телефон (+380XXXXXXXXX або 0XXXXXXXXX): ",
+                     normalize=normalize_phone, check=phone_checker(service))
+    email = ask_text("    Email (Enter, щоб пропустити): ", required=False,
+                     check=check_email)
     client = Client(full_name, phone, email or None)
     try:
         service.register_client(client)  # validate() + INSERT INTO clients
     except ValueError as error:
-        return f"Помилка: {error}. Клієнта не збережено."
+        return f"Помилка: {reason(error)}. Клієнта не збережено."
     return f"Клієнта зареєстровано, ID = {client.id}:\n  {client}"
 
 
 def show_client(service):
-    client_id = ask_int("ID клієнта: ", 1)
+    client_id = ask_id("ID клієнта: ")
     client = service.db.get_client(client_id)
     if client is None:
         return f"Клієнта з ID {client_id} не знайдено."
@@ -334,28 +459,32 @@ def show_client(service):
 
 
 def edit_client(service):
-    client_id = ask_int("ID клієнта для редагування: ", 1)
+    client_id = ask_id("ID клієнта для редагування: ")
     client = service.db.get_client(client_id)
     if client is None:
         return f"Клієнта з ID {client_id} не знайдено."
     print(f"Клієнт:\n  {client}")
     print(f"Нові значення {KEEP_HINT}:")
-    full_name = ask_text(f"  ПІБ [{client.full_name}]: ", default=client.full_name)
-    phone = ask_text(f"  Телефон [{client.phone}]: ", default=client.phone)
+    full_name = ask_text(f"  ПІБ [{client.full_name}]: ", default=client.full_name,
+                         check=check_full_name)
+    phone = ask_text(f"  Телефон [{client.phone}]: ", default=client.phone,
+                     normalize=normalize_phone,
+                     check=phone_checker(service, client_id))
     email = ask_text(f"  Email [{client.email or '—'}] (0: прибрати email): ",
-                     required=False, default=client.email or "")
+                     required=False, default=client.email or "",
+                     check=lambda v: v == "0" or check_email(v))
     email = None if email in ("", "0") else email
     if (full_name, phone, email) == (client.full_name, client.phone, client.email):
         return NOTHING_CHANGED
     try:
         updated = service.update_client(client_id, full_name, phone, email)
     except ValueError as error:
-        return f"Помилка: {error}. Зміни не збережено."
+        return f"Помилка: {reason(error)}. Зміни не збережено."
     return f"Зміни збережено.\n  Було:  {client}\n  Стало: {updated}"
 
 
 def delete_client(service):
-    client_id = ask_int("ID клієнта для видалення: ", 1)
+    client_id = ask_id("ID клієнта для видалення: ")
     client = service.db.get_client(client_id)
     if client is None:
         return f"Клієнта з ID {client_id} не знайдено."
@@ -363,7 +492,7 @@ def delete_client(service):
     try:
         history = service.client_delete_check(client_id)  # BR-11
     except ValueError as error:
-        return f"Помилка: {error}."
+        return f"Помилка: {reason(error)}."
     if history:
         print(f"Разом з клієнтом буде видалено його історію: "
               f"{history} завершен. прокат(и) і сплачені штрафи.")
@@ -400,24 +529,24 @@ def ask_client_for_issue(service):
     Повертає (Client, активних прокатів) або рядок-відмову (3б, 3в).
     """
     while True:
-        client_id = ask_int("ID клієнта: ", 1)
+        client_id = ask_id("ID клієнта: ")
         if service.db.get_client(client_id) is None:
             print(f"  Помилка: клієнта з ID {client_id} не знайдено. Спробуйте ще раз.")
             continue
         try:
             return service.check_client_for_issue(client_id)  # BR-04, BR-05
         except ValueError as error:
-            return f"{error}. Прокат не оформлено."
+            return f"{reason(error)}. Прокат не оформлено."
 
 
 def ask_game_for_issue(service, client_id):
     """Крок 2 видачі: ID гри. Гру не можна видати: причина і питає ще раз (5а, 5б)."""
     while True:
-        game_id = ask_int("ID гри: ", 1)
+        game_id = ask_id("ID гри: ")
         try:
             return service.check_game_for_issue(client_id, game_id)  # BR-01, BR-06
         except ValueError as error:
-            print(f"  Помилка: {error}. Оберіть іншу гру або «-» для скасування.")
+            print(f"  Помилка: {reason(error)}. Оберіть іншу гру або «-» для скасування.")
 
 
 def format_issue_plan(plan):
@@ -472,14 +601,14 @@ def issue_game(service):
     try:
         plan = service.prepare_issue(client.id, game.id, days)  # база не змінюється
     except ValueError as error:
-        return f"Помилка: {error}. Прокат не оформлено."
+        return f"Помилка: {reason(error)}. Прокат не оформлено."
     print(format_issue_plan(plan))
     if not ask_yes_no("Підтвердити видачу?"):
         return ISSUE_NOT_CONFIRMED
     try:
         rental = service.issue_game(client.id, game.id, days)  # UPDATE games + INSERT rentals
     except ValueError as error:
-        return f"Помилка: {error}. Прокат не оформлено, дані не змінено."
+        return f"Помилка: {reason(error)}. Прокат не оформлено, дані не змінено."
     return format_issue_result(service.issue_summary(rental.id))
 
 
@@ -489,7 +618,7 @@ def list_rentals(service):
 
 
 def show_rental(service):
-    rental_id = ask_int("ID прокату: ", 1)
+    rental_id = ask_id("ID прокату: ")
     rows = service.db.rental_details(rental_id=rental_id)
     if not rows:
         return f"Прокат з ID {rental_id} не знайдено."
@@ -497,7 +626,7 @@ def show_rental(service):
 
 
 def client_history(service):
-    client_id = ask_int("ID клієнта: ", 1)
+    client_id = ask_id("ID клієнта: ")
     client = service.db.get_client(client_id)
     if client is None:
         return f"Клієнта з ID {client_id} не знайдено."
@@ -509,7 +638,7 @@ def client_history(service):
 
 def find_rental(service, prompt):
     """Пошук прокату за ID перед зміною. Повертає (рядок прокату або None, ID)."""
-    rental_id = ask_int(prompt, 1)
+    rental_id = ask_id(prompt)
     rows = service.db.rental_details(rental_id=rental_id)
     if not rows:
         return None, rental_id
@@ -530,7 +659,7 @@ def change_rental_days(service):
     try:
         service.change_rental_days(rental_id, new_days)  # UPDATE rentals
     except ValueError as error:
-        return f"Помилка: {error}. Зміни не збережено."
+        return f"Помилка: {reason(error)}. Зміни не збережено."
     return "Строк змінено:\n  " + format_rental(
         *service.db.rental_details(rental_id=rental_id)[0])
 
@@ -546,14 +675,14 @@ def cancel_rental(service):
     try:
         service.check_rental_for_cancel(rental_id)  # BR-20, BR-10
     except ValueError as error:
-        return f"Помилка: {error}. Дані не змінено."
+        return f"Помилка: {reason(error)}. Дані не змінено."
     if not ask_yes_no(f"Скасувати прокат (помилкова видача), повернути гру на "
                       f"полицю і {rental.cost:.2f} грн клієнту?"):
         return "Скасування не підтверджено, дані не змінено."
     try:
         game = service.cancel_rental(rental_id)  # UPDATE rentals, games + INSERT operations
     except ValueError as error:
-        return f"Помилка: {error}. Дані не змінено."
+        return f"Помилка: {reason(error)}. Дані не змінено."
     return (f"Прокат {rental_id} скасовано, «{game_title}»: "
             f"вільно {game.available_copies}/{game.total_copies}. "
             f"Повернути клієнту {rental.cost:.2f} грн.\n"
@@ -569,14 +698,14 @@ def ask_rental_for_return(service):
     Повертає ID або рядок-відмову, якщо прокат уже завершено (BR-10).
     """
     while True:
-        rental_id = ask_int("ID прокату: ", 1)
+        rental_id = ask_id("ID прокату: ")
         if service.db.get_rental(rental_id) is None:
             print(f"  Помилка: прокат з ID {rental_id} не знайдено. Спробуйте ще раз.")
             continue
         try:
             service.check_rental_for_return(rental_id)
         except ValueError as error:
-            return f"Помилка: {error}. {RETURN_NOT_CONFIRMED}"
+            return f"Помилка: {reason(error)}. {RETURN_NOT_CONFIRMED}"
         return rental_id
 
 
@@ -640,14 +769,14 @@ def return_game(service):
     try:
         plan = service.prepare_return(rental.id, return_date)  # база не змінюється
     except ValueError as error:
-        return f"Помилка: {error}. {RETURN_NOT_CONFIRMED}"
+        return f"Помилка: {reason(error)}. {RETURN_NOT_CONFIRMED}"
     print(format_return_plan(plan))
     if not ask_yes_no("Підтвердити повернення?"):
         return RETURN_NOT_CONFIRMED
     try:
         service.return_game(rental.id, return_date)  # rentals + games + fines + operations
     except ValueError as error:
-        return f"Помилка: {error}. {RETURN_NOT_CONFIRMED}"
+        return f"Помилка: {reason(error)}. {RETURN_NOT_CONFIRMED}"
     return format_return_result(service.return_summary(rental.id))
 
 
@@ -660,7 +789,7 @@ def pay_fine(service):
         return NO_UNPAID_FINES
     print(print_list("Несплачені штрафи", unpaid, NO_UNPAID_FINES))
     print(CANCEL_HINT)
-    fine_id = ask_int("ID штрафу: ", 1)
+    fine_id = ask_id("ID штрафу: ")
     fine = service.db.get_fine(fine_id)
     if fine is None:
         return f"Штраф з ID {fine_id} не знайдено."
@@ -671,7 +800,7 @@ def pay_fine(service):
     try:
         service.pay_fine(fine_id)  # UPDATE fines + INSERT operations
     except ValueError as error:
-        return f"Помилка: {error}. Дані не змінено."
+        return f"Помилка: {reason(error)}. Дані не змінено."
     paid = service.db.get_fine(fine_id)
     client_id = service.db.get_rental(paid.rental_id).client_id
     left = sum(f.amount for f in service.db.list_fines(client_id=client_id,
@@ -692,14 +821,13 @@ def operations_history(service):
     text = read("ID прокату (Enter: уся історія): ")
     rental_id = None
     if text:
-        try:
-            rental_id = int(text)
-        except ValueError:
-            return f"Помилка: «{text}» не є цілим числом."
+        if not INT_PATTERN.fullmatch(text) or not 1 <= int(text) <= MAX_ID:
+            return f"Помилка: «{text}» не є ID (ціле число від 1 до {MAX_ID})."
+        rental_id = int(text)
     try:
         rows = service.operation_history(rental_id=rental_id)
     except ValueError as error:
-        return f"{error}."
+        return f"{reason(error)}."
     title = (f"Історія прокату #{rental_id}" if rental_id else "Історія операцій")
     return print_list(title, [format_operation(*row) for row in rows],
                       EMPTY_OPERATIONS)
@@ -750,11 +878,11 @@ def ask_state(prompt):
 def rental_state(service):
     """Стан прокату і перевірка переходу в інший стан (День 11)."""
     today = date.today()
-    rental_id = ask_int("ID прокату: ", 1)
+    rental_id = ask_id("ID прокату: ")
     try:
         state = service.rental_state(rental_id, today)
     except ValueError as error:
-        return f"{error}."
+        return f"{reason(error)}."
     print(format_rental_state(state))
     print(CANCEL_HINT)
     target = ask_state("Перевести в стан (номер, Enter: нічого не змінювати): ")
@@ -763,7 +891,7 @@ def rental_state(service):
     try:
         service.check_state_change(rental_id, target, today)  # таблиця + правила
     except ValueError as error:
-        return f"Помилка: {error}. {STATE_NOT_CHANGED}"
+        return f"Помилка: {reason(error)}. {STATE_NOT_CHANGED}"
 
     if target == RentalStatus.RETURNED:
         print(format_return_plan(service.prepare_return(rental_id, today)))
@@ -776,7 +904,7 @@ def rental_state(service):
     try:
         rental = service.change_state(rental_id, target, today)
     except ValueError as error:
-        return f"Помилка: {error}. {STATE_NOT_CHANGED}"
+        return f"Помилка: {reason(error)}. {STATE_NOT_CHANGED}"
     text = f"Стан прокату {rental_id} змінено: «{old}» → «{rental.status}»."
     if target == RentalStatus.RETURNED:
         text = format_return_result(service.return_summary(rental_id)) + "\n" + text
@@ -820,6 +948,11 @@ def print_header(db):
     counts = db.counts()
     print(f"База даних: {db.path} (ігор: {counts['games']}, "
           f"клієнтів: {counts['clients']}, прокатів: {counts['rentals']})")
+    problems = db.check_integrity()  # День 12: PRAGMA quick_check, foreign_key_check
+    if problems:
+        print("Увага! Перевірка бази знайшла проблеми:")
+        for problem in problems:
+            print(f"  - {problem}")
 
 
 def print_menu(menu):
@@ -838,10 +971,7 @@ def handle_choice(choice, menu):
     if choice in menu:
         title, action = menu[choice]
         print(f"\n--- {title} ---")
-        try:
-            result = action()
-        except Cancelled:
-            result = CANCELLED
+        result = run_action(action)
         if result:  # підменю нічого не повертає
             print(result)
     elif not choice:
@@ -851,8 +981,25 @@ def handle_choice(choice, menu):
     return True
 
 
+def open_database(db_path):
+    """Відкриває базу. Помилка (файл пошкоджено, заблоковано): None і пояснення."""
+    try:
+        return Database(db_path)  # файл є: відкриваємо; файлу немає: створюємо
+    except DataError as error:
+        print(f"Помилка бази даних: {reason(error)}.")
+        if error.kind == "locked":
+            print("Закрийте іншу програму, яка відкрила базу, і запустіть знову.")
+        else:
+            print(f"Файл: {db_path}. Перевірте його або перейменуйте, тоді програма "
+                  f"створить нову порожню базу.")
+        return None
+
+
 def main(db_path="rental.db"):
-    db = Database(db_path)  # файл є: відкриваємо; файлу немає: створюємо таблиці
+    db = open_database(db_path)
+    if db is None:
+        print("Роботу завершено. Дані у файлі не змінено.")
+        return
     service = RentalService(db)
     menu = build_menu(service)
     print_header(db)

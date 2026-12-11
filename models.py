@@ -15,29 +15,96 @@ docs/state-diagram.png). Події RentalEvent, таблиця переході
 переходів. Та сама таблиця переходів зберігається в SQLite
 (status_transitions), і тригер бази не дає записати заборонений перехід.
 
+День 12: валідація даних (docs/validation.md). Перевірки окремих полів
+винесено у функції check_text, check_int, check_price, check_phone,
+check_email (одне джерело правил: їх викликає і validate() класів, і
+введення в main.py, щоб помилку показати одразу після поля). Числа
+перевіряються ще й за типом (bool, NaN, нескінченність не проходять),
+текст за довжиною і на керівні символи. normalize_phone приводить
+телефон до формату +380XXXXXXXXX (дозволяє пробіли, дефіси, 0XX...).
+
 Класи тут нічого не знають про базу даних: збереженням займається
 database.py, а сценаріями (видача, повернення) services.py.
 """
 
+import math
 import re
 from datetime import date
 from enum import Enum
 
 PHONE_PATTERN = re.compile(r"^\+380\d{9}$")  # BR-17: +380XXXXXXXXX
+EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s.]+$")  # BR-18
 NAME_MIN_LEN = 2
 NAME_MAX_LEN = 100
+GENRE_MAX_LEN = 50
+EMAIL_MAX_LEN = 100
 MAX_PLAYERS_LIMIT = 20
+MAX_AGE = 18
 MAX_COPIES = 50
+PRICE_MAX = 10000.0  # грн за день: більше означає помилку введення
 
 
-def _check_name(value, field_name):
-    """BR-14: рядок від 2 до 100 символів (пробіли по краях не рахуються)."""
+def check_text(value, field_name, min_len=NAME_MIN_LEN, max_len=NAME_MAX_LEN):
+    """BR-14: рядок від min_len до max_len символів, без керівних символів."""
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{field_name}: поле не може бути порожнім")
-    if not NAME_MIN_LEN <= len(value.strip()) <= NAME_MAX_LEN:
-        raise ValueError(
-            f"{field_name}: від {NAME_MIN_LEN} до {NAME_MAX_LEN} символів"
-        )
+    if not min_len <= len(value.strip()) <= max_len:
+        raise ValueError(f"{field_name}: від {min_len} до {max_len} символів")
+    if any(not ch.isprintable() for ch in value):
+        raise ValueError(f"{field_name}: недопустимі (керівні) символи")
+
+
+_check_name = check_text  # стара назва (Дні 6–11)
+
+
+def check_int(value, field_name, low, high):
+    """Ціле число (не bool, не дробове) в межах [low, high]."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{field_name}: має бути цілим числом")
+    if not low <= value <= high:
+        raise ValueError(f"{field_name}: від {low} до {high}")
+
+
+def check_price(value, field_name="Ціна за день"):
+    """BR-16: число > 0 і не більше PRICE_MAX (NaN і нескінченність не проходять)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name}: має бути числом")
+    if not math.isfinite(value):
+        raise ValueError(f"{field_name}: недопустиме значення {value}")
+    if value <= 0:
+        raise ValueError(f"{field_name} має бути більшою за 0")
+    if value > PRICE_MAX:
+        raise ValueError(f"{field_name}: не більше {PRICE_MAX:.0f} грн")
+
+
+def normalize_phone(text):
+    """«067 123-45-67», «0671234567», «380671234567» -> «+380671234567».
+
+    Прибирає пробіли, дефіси і дужки. Якщо формат невідомий, повертає
+    текст без змін (його відхилить check_phone).
+    """
+    digits = re.sub(r"[\s\-()]", "", text or "")
+    if re.fullmatch(r"0\d{9}", digits):
+        return "+38" + digits
+    if re.fullmatch(r"380\d{9}", digits):
+        return "+" + digits
+    return digits
+
+
+def check_phone(value):
+    """BR-17: формат +380XXXXXXXXX (унікальність перевіряє база, UNIQUE)."""
+    if not isinstance(value, str) or not PHONE_PATTERN.match(value):
+        raise ValueError("Телефон: формат +380XXXXXXXXX")
+
+
+def check_email(value):
+    """BR-18: один знак @, крапка в домені, без пробілів, до 100 символів."""
+    if value is None:
+        return
+    if not isinstance(value, str) or len(value) > EMAIL_MAX_LEN:
+        raise ValueError(f"Email: не більше {EMAIL_MAX_LEN} символів")
+    if not EMAIL_PATTERN.match(value):
+        raise ValueError("Email: має містити @ і крапку в домені, без пробілів")
 
 
 class RentalStatus(Enum):
@@ -198,20 +265,19 @@ class Game:
 
     def validate(self):
         """Перевірка даних за BR-14 – BR-16. При помилці кидає ValueError."""
-        _check_name(self.title, "Назва гри")
-        if not isinstance(self.genre, str) or not self.genre.strip():
-            raise ValueError("Жанр: поле не може бути порожнім")
-        if not 1 <= self.min_players <= self.max_players <= MAX_PLAYERS_LIMIT:
+        check_text(self.title, "Назва гри")
+        check_text(self.genre, "Жанр", max_len=GENRE_MAX_LEN)
+        check_int(self.min_players, "Мінімум гравців", 1, MAX_PLAYERS_LIMIT)
+        check_int(self.max_players, "Максимум гравців", 1, MAX_PLAYERS_LIMIT)
+        if self.min_players > self.max_players:
             raise ValueError(
                 f"Кількість гравців: 1 ≤ мін ≤ макс ≤ {MAX_PLAYERS_LIMIT}"
             )
-        if not 0 <= self.age_limit <= 18:
-            raise ValueError("Вікове обмеження: від 0 до 18")
-        if self.price_per_day <= 0:
-            raise ValueError("Ціна за день має бути більшою за 0")
-        if not 1 <= self.total_copies <= MAX_COPIES:
-            raise ValueError(f"Кількість примірників: від 1 до {MAX_COPIES}")
-        if not 0 <= self.available_copies <= self.total_copies:
+        check_int(self.age_limit, "Вікове обмеження", 0, MAX_AGE)
+        check_price(self.price_per_day)
+        check_int(self.total_copies, "Кількість примірників", 1, MAX_COPIES)
+        check_int(self.available_copies, "Вільні примірники", 0, MAX_COPIES)
+        if self.available_copies > self.total_copies:
             raise ValueError("Вільних примірників не може бути більше, ніж усього")
 
     def __str__(self):
@@ -248,14 +314,9 @@ class Client:
         Унікальність телефону перевіряє база даних (UNIQUE), бо для цього
         потрібні всі інші клієнти.
         """
-        _check_name(self.full_name, "ПІБ")
-        if not isinstance(self.phone, str) or not PHONE_PATTERN.match(self.phone):
-            raise ValueError("Телефон: формат +380XXXXXXXXX")
-        if self.email is not None:
-            local, _, domain = self.email.partition("@")
-            if (not local or "." not in domain
-                    or domain.startswith(".") or domain.endswith(".")):
-                raise ValueError("Email: має містити @ і крапку в домені")
+        check_text(self.full_name, "ПІБ")
+        check_phone(self.phone)
+        check_email(self.email)
 
     def __str__(self):
         email = self.email or "—"

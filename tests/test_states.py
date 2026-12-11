@@ -206,7 +206,9 @@ class StatePersistenceTest(unittest.TestCase):
         self.assertEqual(len(db.allowed_transitions()), 4)
         names = [r[0] for r in db.connection.execute(
             "SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name")]
-        self.assertEqual(names, ["rentals_initial_status", "rentals_status_transition"])
+        state_triggers = [n for n in names if "_check_" not in n]  # без тригерів Дня 12
+        self.assertEqual(state_triggers,
+                         ["rentals_initial_status", "rentals_status_transition"])
         db.close()
 
 

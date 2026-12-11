@@ -234,6 +234,8 @@
 
 **Тригери (День 11):** `rentals_initial_status` (новий прокат лише `ISSUED`) і `rentals_status_transition` (`UPDATE status` лише за рядком із `status_transitions`, інакше `RAISE(ABORT)`). SQL: `schema.sql`, опис: [states.md](states.md), розділ 5.
 
+**Тригери перевірки даних (День 12):** 16 тригерів `<таблиця>_check_<правило>_insert/update` (по 2 на кожне з 8 правил `database.VALIDATION_RULES`): довжина ПІБ, назви і жанру, формат телефону і email (`clients`, `games`), цілі числа й межі гравців, ціна до 10000 грн (`games`), формат дат `РРРР-ММ-ДД` і порядок дат прокату, вартість > 0 (`rentals`). Разом з `CHECK`, `UNIQUE`, `FOREIGN KEY` і `NOT NULL` вони не пропускають некоректні дані навіть прямим SQL. Опис: [validation.md](validation.md), розділ 4.
+
 ## 8. Ключі та зв'язки таблиць
 
 | Зовнішній ключ | Посилається на | Зв'язок | Що забезпечує |

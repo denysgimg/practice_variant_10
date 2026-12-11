@@ -72,13 +72,17 @@ class AddAndViewTest(unittest.TestCase):
         self.assertIn("Клієнта з ID 7 не знайдено", output)
 
     def test_invalid_client_not_saved(self):
-        output = run("2", "2", "Іван", "0931112233", "", "1", "0")
-        self.assertIn("Телефон: формат +380XXXXXXXXX. Клієнта не збережено", output)
+        # День 12: телефон перевіряється одразу, поле питається ще раз
+        output = run("2", "2", "Іван", "12345", "-", "1", "0")
+        self.assertIn("Телефон: формат +380XXXXXXXXX. Спробуйте ще раз", output)
+        self.assertIn(main.CANCELLED, output)
         self.assertIn(main.EMPTY_CLIENTS, output)
 
     def test_duplicate_phone_not_saved(self):
-        output = run(*CLIENT_1, "2", "2", "Інший", "+380931112233", "", "0")
-        self.assertIn("Клієнт з таким телефоном уже існує", output)
+        # День 12: дубль телефону видно одразу, ще до збереження
+        output = run(*CLIENT_1, "2", "2", "Інший", "+380931112233", "-", "1", "0")
+        self.assertIn("телефон +380931112233 уже має клієнт [1]", output)
+        self.assertIn("Клієнти (усього: 1)", output)
 
     def test_issue_and_view_rentals(self):
         output = run(*GAME_1, *CLIENT_1, *CLIENT_2,
