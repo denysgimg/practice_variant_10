@@ -48,10 +48,26 @@ UPDATE status лише за дозволеним переходом, інакш�
     timeout=5 с на заблоковану базу, check_integrity() перевіряє файл
     (PRAGMA quick_check, foreign_key_check) під час запуску.
 
+День 13: пошук, фільтрація і сортування через SQL-запити (docs/search-check.md).
+  * find_games, find_clients, find_rentals: усі умови в WHERE, сортування
+    в ORDER BY, значення лише через параметри «?». Поле сортування
+    обирається тільки зі списку (GAME_SORTS, CLIENT_SORTS, RENTAL_SORTS),
+    тому в текст SQL не потрапляє нічого, що ввів користувач.
+  * Пошук без урахування регістру і для кирилиці: вбудовані LOWER і LIKE
+    у SQLite знають лише латиницю, тому в з'єднанні зареєстровано
+    SQL-функцію ulower() (Python str.casefold + однаковий апостроф).
+    Умова: ulower(title) LIKE ulower(?) ESCAPE '\\', де ? = '%текст%'
+    (символи % і _ у введеному тексті екрануються і шукаються як є).
+  * Фільтри за жанром (категорія), станом гри, станом прокату, станом
+    клієнта (активні прокати, борг), кількістю гравців, ціною, віком,
+    датами. Популярність гри і борг клієнта рахуються в тому ж запиті
+    (LEFT JOIN, COUNT, SUM, GROUP BY).
+
 Тут немає бізнес-правил: «чи можна видати гру» вирішує services.py,
 а «чи правильні дані» перевіряють самі класи (validate).
 """
 
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import date
@@ -66,6 +82,113 @@ RULE_TABLES = ("status_transitions",)  # День 11: правила перех�
 STATE_ERROR = "Недопустимий перехід стану прокату"
 DATA_ERROR = "Некоректні дані"  # День 12: префікс повідомлень тригерів перевірки
 BUSY_TIMEOUT = 5  # секунд чекати, якщо базу заблокувала інша програма
+
+# ---------- День 13: пошук, фільтрація, сортування ----------
+SEARCH_MAX_LEN = 50  # найдовший текст пошуку
+_APOSTROPHES = str.maketrans({"’": "'", "ʼ": "'", "`": "'", "‘": "'"})
+
+
+def ulower(value):
+    """SQL-функція ulower(): нижній регістр для будь-якої мови (і кирилиці).
+
+    Вбудована LOWER() у SQLite змінює лише латиницю, тому «КАТАН» і «катан»
+    для неї різні. Різні апострофи (’ ʼ ` ') вважаються однаковими.
+    """
+    if not isinstance(value, str):
+        return value
+    return value.translate(_APOSTROPHES).casefold()
+
+
+UKR_ALPHABET = "абвгґдеєжзиіїйклмнопрстуфхцчшщьюя"
+_UKR_ORDER = {ch: i for i, ch in enumerate(UKR_ALPHABET)}
+
+
+def ukr_key(value):
+    """Ключ сортування за українським алфавітом без урахування регістру.
+
+    Звичайне сортування рядків іде за кодами символів, і тоді «Іваненко»,
+    «Єва», «Ґудзь» опиняються після «Я». Тут кожна українська літера має
+    своє місце в алфавіті; цифри, латиниця й інші символи йдуть перед нею.
+    """
+    key = []
+    for ch in ulower(value or ""):
+        if ch in _UKR_ORDER:
+            key.append((1, _UKR_ORDER[ch]))
+        else:
+            key.append((0, ord(ch)))
+    return key
+
+
+def ukr_collation(left, right):
+    """SQL-колація UKR: ORDER BY title COLLATE UKR (українська абетка)."""
+    a, b = ukr_key(left), ukr_key(right)
+    return (a > b) - (a < b)
+
+
+def like_pattern(text):
+    """Шаблон LIKE «містить текст»: %текст%, де % _ \\ з тексту екрановано."""
+    escaped = (text.replace("\\", "\\\\").replace("%", "\\%")
+               .replace("_", "\\_"))
+    return f"%{escaped}%"
+
+
+def phone_digits(text):
+    """Цифри з тексту пошуку для телефону: «067 123» -> «067123», без цифр -> ''."""
+    if re.fullmatch(r"[\d\s()+\-]+", text or ""):
+        return re.sub(r"\D", "", text)
+    return ""
+
+
+# Поле сортування -> вираз ORDER BY. Користувач обирає лише ключ зі списку,
+# тому в SQL потрапляє тільки текст звідси (захист від SQL-ін'єкції).
+GAME_SORTS = {
+    "title": ("назва", "g.title COLLATE UKR"),
+    "price": ("ціна за день", "g.price_per_day"),
+    "popularity": ("популярність (кількість прокатів)", "rentals_count"),
+    "available": ("вільні примірники", "g.available_copies"),
+    "age": ("вік від", "g.age_limit"),
+    "id": ("ID", "g.id"),
+}
+GAME_STATES = {
+    "available": ("є вільні примірники", "g.is_active = 1 AND g.available_copies > 0"),
+    "rented_out": ("усі примірники видано", "g.is_active = 1 AND g.available_copies = 0"),
+    "inactive": ("списані", "g.is_active = 0"),
+}
+CLIENT_SORTS = {
+    "name": ("ПІБ", "full_name COLLATE UKR"),
+    "registered": ("дата реєстрації", "registered_at"),
+    "rentals": ("кількість прокатів", "rentals_count"),
+    "debt": ("сума несплачених штрафів", "debt"),
+    "id": ("ID", "id"),
+}
+CLIENT_STATES = {
+    "active": ("мають гру на руках", "active_count > 0"),
+    "debtors": ("боржники (прострочення або несплачений штраф)",
+                "overdue_count > 0 OR debt > 0"),
+    "no_rentals": ("ще не брали ігор", "rentals_count = 0"),
+    "can_rent": ("можуть узяти гру зараз",
+                 "overdue_count = 0 AND debt = 0 AND active_count < 3"),  # BR-04, BR-05
+}
+RENTAL_SORTS = {
+    "issue_date": ("дата видачі", "r.issue_date"),
+    "due_date": ("плановий строк повернення", "r.due_date"),
+    "return_date": ("дата повернення", "r.return_date"),
+    "cost": ("вартість", "r.cost"),
+    "game": ("назва гри", "g.title COLLATE UKR"),
+    "client": ("ПІБ клієнта", "c.full_name COLLATE UKR"),
+}
+NULLABLE_SORTS = {"r.return_date"}  # порожні значення завжди в кінці списку
+
+
+def order_clause(sorts, sort, descending, tie_break):
+    """ORDER BY з дозволеного списку sorts. Невідоме поле: ValueError."""
+    if sort not in sorts:
+        raise ValueError("Сортування можливе за: " +
+                         ", ".join(label for label, _ in sorts.values()))
+    expr = sorts[sort][1]
+    direction = "DESC" if descending else "ASC"
+    nulls = f"{expr} IS NULL, " if expr in NULLABLE_SORTS else ""
+    return f" ORDER BY {nulls}{expr} {direction}, {tie_break}"
 
 
 class DataError(ValueError):
@@ -287,6 +410,9 @@ class Database:
         try:
             self.connection = sqlite3.connect(path, timeout=BUSY_TIMEOUT)
             self.connection.row_factory = sqlite3.Row
+            # День 13: пошук без урахування регістру і для кирилиці
+            self.connection.create_function("ulower", 1, ulower, deterministic=True)
+            self.connection.create_collation("UKR", ukr_collation)
             self.connection.execute("PRAGMA foreign_keys = ON")
             self.create_tables()
         except sqlite3.Error as error:
@@ -560,26 +686,65 @@ class Database:
 
     def search_games(self, text="", genre=None, players=None, only_available=False,
                      order_by="title"):
-        """Пошук за частиною назви, фільтр за жанром / кількістю гравців / наявністю."""
-        allowed_order = {"title", "price_per_day", "genre", "age_limit"}
-        if order_by not in allowed_order:
-            raise ValueError(f"Сортування можливе за: {', '.join(sorted(allowed_order))}")
-        sql = "SELECT * FROM games WHERE 1 = 1"
+        """Сумісність з Днями 6–12: ігри без кількості прокатів (див. find_games)."""
+        sort = {"price_per_day": "price", "age_limit": "age"}.get(order_by, order_by)
+        if sort == "genre":
+            sort = "title"
+        rows = self.find_games(text=text, genre=genre, players=players,
+                               state="available" if only_available else None,
+                               sort=sort)
+        return [game for game, _ in rows]
+
+    def list_genres(self):
+        """Жанри (категорії) каталогу без повторів: SELECT DISTINCT (День 13)."""
+        rows = self._query("SELECT DISTINCT genre FROM games ORDER BY genre COLLATE UKR")
+        seen, genres = set(), []
+        for (genre,) in rows:  # «стратегія» і «Стратегія» вважаємо одним жанром
+            if ulower(genre) not in seen:
+                seen.add(ulower(genre))
+                genres.append(genre)
+        return genres
+
+    def find_games(self, text=None, genre=None, players=None, max_price=None,
+                   player_age=None, state=None, sort="title", descending=False):
+        """День 13. Пошук, фільтрація і сортування ігор одним SQL-запитом.
+
+        text: частина назви АБО жанру (без урахування регістру);
+        genre: жанр повністю (категорія); players: гра підходить для стількох
+        гравців; max_price: ціна за день не більша; player_age: гра дозволена
+        з цього віку (age_limit <= вік); state: ключ GAME_STATES.
+        Порожня умова (None або '') не додається. Повертає список пар
+        (Game, кількість прокатів без скасованих).
+        """
+        order = order_clause(GAME_SORTS, sort, descending, "g.title COLLATE UKR, g.id")
+        sql = ("SELECT g.*, COUNT(r.id) AS rentals_count"
+               " FROM games g"
+               " LEFT JOIN rentals r ON r.game_id = g.id AND r.status <> 'CANCELLED'"
+               " WHERE 1 = 1")
         params = []
+        if text:
+            sql += (" AND (ulower(g.title) LIKE ulower(?) ESCAPE '\\'"
+                    " OR ulower(g.genre) LIKE ulower(?) ESCAPE '\\')")
+            params += [like_pattern(text)] * 2
         if genre:
-            sql += " AND genre = ?"
+            sql += " AND ulower(g.genre) = ulower(?)"
             params.append(genre)
         if players is not None:
-            sql += " AND min_players <= ? AND max_players >= ?"
+            sql += " AND g.min_players <= ? AND g.max_players >= ?"
             params += [players, players]
-        if only_available:
-            sql += " AND is_active = 1 AND available_copies > 0"
-        sql += f" ORDER BY {order_by}"  # order_by перевірено списком вище
-        games = [self._row_to_game(r) for r in self._query(sql, params)]
-        # LIKE у SQLite не розрізняє регістр тільки для латиниці,
-        # тому пошук за назвою (кирилиця) робимо в Python
-        text = text.strip().casefold()
-        return [g for g in games if text in g.title.casefold()]
+        if max_price is not None:
+            sql += " AND g.price_per_day <= ?"
+            params.append(max_price)
+        if player_age is not None:
+            sql += " AND g.age_limit <= ?"
+            params.append(player_age)
+        if state:
+            if state not in GAME_STATES:
+                raise ValueError(f"Невідомий стан гри: {state}")
+            sql += f" AND ({GAME_STATES[state][1]})"  # текст лише зі словника
+        sql += " GROUP BY g.id" + order
+        return [(self._row_to_game(r), r["rentals_count"])
+                for r in self._query(sql, params)]
 
     # ---------- клієнти ----------
 
@@ -634,6 +799,44 @@ class Database:
             raise ValueError("Сортування можливе за: id, full_name")
         rows = self._query(f"SELECT * FROM clients ORDER BY {order_by}")
         return [self._row_to_client(r) for r in rows]
+
+    def find_clients(self, text=None, state=None, sort="name", descending=False):
+        """День 13. Пошук, фільтрація і сортування клієнтів одним SQL-запитом.
+
+        text: частина ПІБ або email (без урахування регістру) чи цифри
+        телефону («067», «123 45»); state: ключ CLIENT_STATES.
+        Повертає список кортежів (Client, прокатів, активних, сума боргу).
+        """
+        order = order_clause(CLIENT_SORTS, sort, descending, "full_name COLLATE UKR, id")
+        inner = ("SELECT c.*,"
+                 " (SELECT COUNT(*) FROM rentals r WHERE r.client_id = c.id"
+                 "   AND r.status <> 'CANCELLED') AS rentals_count,"
+                 " (SELECT COUNT(*) FROM rentals r WHERE r.client_id = c.id"
+                 "   AND r.status IN ('ISSUED', 'OVERDUE')) AS active_count,"
+                 " (SELECT COUNT(*) FROM rentals r WHERE r.client_id = c.id"
+                 "   AND r.status = 'OVERDUE') AS overdue_count,"
+                 " (SELECT COALESCE(SUM(f.amount), 0) FROM fines f"
+                 "   JOIN rentals r ON r.id = f.rental_id"
+                 "   WHERE r.client_id = c.id AND f.is_paid = 0) AS debt"
+                 " FROM clients c")
+        sql = f"SELECT * FROM ({inner}) WHERE 1 = 1"
+        params = []
+        if text:
+            conditions = ["ulower(full_name) LIKE ulower(?) ESCAPE '\\'",
+                          "ulower(email) LIKE ulower(?) ESCAPE '\\'"]
+            params += [like_pattern(text)] * 2
+            digits = phone_digits(text)
+            if digits:
+                conditions.append("phone LIKE ?")
+                params.append(f"%{digits}%")
+            sql += " AND (" + " OR ".join(conditions) + ")"
+        if state:
+            if state not in CLIENT_STATES:
+                raise ValueError(f"Невідомий стан клієнта: {state}")
+            sql += f" AND ({CLIENT_STATES[state][1]})"  # текст лише зі словника
+        sql += order
+        return [(self._row_to_client(r), r["rentals_count"], r["active_count"],
+                 round(r["debt"], 2)) for r in self._query(sql, params)]
 
     # ---------- прокати ----------
 
@@ -741,6 +944,51 @@ class Database:
             sql += " AND r.client_id = ?"
             params.append(client_id)
         rows = self._query(sql + " ORDER BY r.id", params)
+        return [(self._row_to_rental(r), r["game_title"], r["client_name"])
+                for r in rows]
+
+    def find_rentals(self, text=None, statuses=None, date_from=None, date_to=None,
+                     client_id=None, game_id=None, sort="issue_date",
+                     descending=False):
+        """День 13. Пошук, фільтрація і сортування прокатів (JOIN трьох таблиць).
+
+        text: частина назви гри або ПІБ клієнта (без урахування регістру)
+        чи цифри телефону клієнта; statuses: список RentalStatus;
+        date_from / date_to: дата видачі в межах (включно).
+        Повертає список трійок (Rental, назва гри, ПІБ клієнта).
+        """
+        order = order_clause(RENTAL_SORTS, sort, descending, "r.id")
+        sql = ("SELECT r.*, g.title AS game_title, c.full_name AS client_name"
+               " FROM rentals r"
+               " JOIN games g ON g.id = r.game_id"
+               " JOIN clients c ON c.id = r.client_id"
+               " WHERE 1 = 1")
+        params = []
+        if text:
+            conditions = ["ulower(g.title) LIKE ulower(?) ESCAPE '\\'",
+                          "ulower(c.full_name) LIKE ulower(?) ESCAPE '\\'"]
+            params += [like_pattern(text)] * 2
+            digits = phone_digits(text)
+            if digits:
+                conditions.append("c.phone LIKE ?")
+                params.append(f"%{digits}%")
+            sql += " AND (" + " OR ".join(conditions) + ")"
+        if statuses:
+            sql += f" AND r.status IN ({', '.join('?' * len(statuses))})"
+            params += [s.name for s in statuses]
+        if date_from is not None:
+            sql += " AND r.issue_date >= ?"
+            params.append(_from_date(date_from))
+        if date_to is not None:
+            sql += " AND r.issue_date <= ?"
+            params.append(_from_date(date_to))
+        if client_id is not None:
+            sql += " AND r.client_id = ?"
+            params.append(client_id)
+        if game_id is not None:
+            sql += " AND r.game_id = ?"
+            params.append(game_id)
+        rows = self._query(sql + order, params)
         return [(self._row_to_rental(r), r["game_title"], r["client_name"])
                 for r in rows]
 

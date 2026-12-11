@@ -37,6 +37,13 @@
   таблиця переходів (InvalidTransition), потім бізнес-правила (BR-08,
   BR-20), і лише тоді звичайна операція: повернення або скасування.
 
+День 13: пошук, фільтрація і сортування (docs/search-check.md).
+  search_games, search_clients, search_rentals, quick_search: перевірка
+  умов (текст до 50 символів, межі чисел, порядок дат), оновлення
+  прострочень (BR-08), щоб фільтр за станом бачив актуальні статуси,
+  і виклик SQL-запиту з database.py (find_games, find_clients,
+  find_rentals). Порожня умова означає «не фільтрувати».
+
 Розрахунок штрафу винесено в окремі класи-стратегії (патерн Strategy).
 """
 
@@ -44,9 +51,10 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import date, timedelta
 
-from models import (Client, Fine, Game, InvalidTransition, Operation,
-                    OperationType, Rental, RentalStatus, event_for,
-                    forbidden_reason)
+from database import SEARCH_MAX_LEN
+from models import (MAX_PLAYERS_LIMIT, PRICE_MAX, Client, Fine, Game,
+                    InvalidTransition, Operation, OperationType, Rental,
+                    RentalStatus, check_text, event_for, forbidden_reason)
 
 MIN_DAYS = 1
 MAX_DAYS = 14                 # BR-02
@@ -54,6 +62,7 @@ MAX_ACTIVE_RENTALS = 3        # BR-05
 REGULAR_CLIENT_RETURNS = 5    # повернень вчасно, щоб стати постійним клієнтом
 CANCEL_PERIOD_DAYS = 1        # BR-20: скасувати можна в день видачі або наступного дня
 ACTIVE = (RentalStatus.ISSUED, RentalStatus.OVERDUE)  # прокат ще не завершено
+MAX_PLAYER_AGE = 99           # День 13: фільтр «вік гравця»
 
 
 # ---------- дані для видачі гри (День 9) ----------
@@ -698,3 +707,59 @@ class RentalService:
         """UC-08. Усі прокати клієнта."""
         self._get_client(client_id)
         return self.db.list_rentals(client_id=client_id)
+
+    # --- пошук, фільтрація, сортування (День 13) ---
+
+    @staticmethod
+    def clean_search_text(text):
+        """Текст пошуку: зайві пробіли прибрано, до SEARCH_MAX_LEN символів.
+
+        Порожній текст (None, '', пробіли) -> None: умову не враховувати.
+        """
+        text = " ".join((text or "").split())
+        if not text:
+            return None
+        check_text(text, "Текст пошуку", min_len=1, max_len=SEARCH_MAX_LEN)
+        return text
+
+    def search_games(self, text=None, genre=None, players=None, max_price=None,
+                     player_age=None, state=None, sort="title", descending=False):
+        """Ігри за умовами (усі необов'язкові). [(Game, кількість прокатів)]."""
+        text = self.clean_search_text(text)
+        if players is not None and not 1 <= players <= MAX_PLAYERS_LIMIT:
+            raise ValueError(f"Кількість гравців від 1 до {MAX_PLAYERS_LIMIT}")
+        if max_price is not None and not 0 < max_price <= PRICE_MAX:
+            raise ValueError(f"Ціна від 0 до {PRICE_MAX:.0f} грн")
+        if player_age is not None and not 0 <= player_age <= MAX_PLAYER_AGE:
+            raise ValueError(f"Вік гравця від 0 до {MAX_PLAYER_AGE}")
+        return self.db.find_games(text=text, genre=genre or None, players=players,
+                                  max_price=max_price, player_age=player_age,
+                                  state=state, sort=sort, descending=descending)
+
+    def search_clients(self, text=None, state=None, sort="name", descending=False,
+                       today=None):
+        """Клієнти за умовами. [(Client, прокатів, активних, борг)]."""
+        text = self.clean_search_text(text)
+        self.check_overdue(today)  # BR-08: «боржники» з актуальними статусами
+        return self.db.find_clients(text=text, state=state, sort=sort,
+                                    descending=descending)
+
+    def search_rentals(self, text=None, statuses=None, date_from=None, date_to=None,
+                       sort="issue_date", descending=False, today=None):
+        """Прокати за умовами. [(Rental, назва гри, ПІБ клієнта)]."""
+        text = self.clean_search_text(text)
+        if date_from and date_to and date_from > date_to:
+            raise ValueError("Дата «від» не може бути пізніше дати «до»")
+        self.check_overdue(today)  # BR-08: фільтр «Прострочено» без запізнень
+        return self.db.find_rentals(text=text, statuses=statuses,
+                                    date_from=date_from, date_to=date_to,
+                                    sort=sort, descending=descending)
+
+    def quick_search(self, text, today=None):
+        """Один текст у всіх даних: (ігри, клієнти, прокати)."""
+        text = self.clean_search_text(text)
+        if text is None:
+            raise ValueError("Введіть текст для пошуку")
+        return (self.search_games(text),
+                self.search_clients(text, today=today),
+                self.search_rentals(text, today=today))

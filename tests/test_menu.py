@@ -1,4 +1,4 @@
-"""Тести консольного меню (День 5, оновлено в День 7)."""
+"""Тести консольного меню (День 5, оновлено в Дні 7 і 13)."""
 
 import io
 import unittest
@@ -10,7 +10,7 @@ from database import Database
 from main import NOT_IMPLEMENTED
 from services import RentalService
 
-NOT_READY_KEYS = ["5", "7", "9"]  # пункти, які ще не реалізовано (4 і 6: День 10)
+NOT_READY_KEYS = ["5", "9"]  # пункти, які ще не реалізовано (7: День 13)
 
 
 def run_with_input(*answers):
@@ -39,7 +39,7 @@ class MenuTest(unittest.TestCase):
         self.assertIn("Роботу завершено", output)
 
     def test_repeated_choice(self):
-        output = run_with_input("5", "5", "7", "5", "0")
+        output = run_with_input("5", "5", "9", "5", "0")
         self.assertEqual(output.count(NOT_IMPLEMENTED), 4)
 
     def test_end_of_input_does_not_crash(self):

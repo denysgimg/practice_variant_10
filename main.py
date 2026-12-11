@@ -39,20 +39,32 @@
   переривається без змін у базі, програма продовжує роботу.
   Непередбачені помилки записуються у файл errors.log.
 Дані зберігаються в SQLite (rental.db) і залишаються після перезапуску.
-Пункти 5, 7 і 9 ще заглушки, їх буде зроблено на наступних днях.
+День 13: пошук, фільтрація і сортування (docs/search-check.md).
+  7. Пошук, фільтрація і сортування: ігри (назва або жанр, жанр, гравці,
+     ціна, вік, стан), клієнти (ПІБ, телефон, email, активні, боржники),
+     прокати (гра або клієнт, стан, дати видачі) і швидкий пошук по всіх
+     даних. Enter пропускає умову. Регістр не враховується (і для
+     кирилиці), сортування за вибраним полем за зростанням або спаданням.
+     Усе виконується SQL-запитами (database.find_*). Якщо збігів немає,
+     програма так і пише і підказує змінити умови.
+  Запуск з іншою базою: python main.py demo.db (демо-дані: demo_data.py).
+Пункти 5 і 9 ще заглушки, їх буде зроблено на наступних днях.
 Будь-яке введення можна скасувати: «-» і Enter (або Ctrl+C).
 """
 
 import re
+import sys
 import traceback
 from datetime import date, datetime
 
-from database import Database, DataError
-from models import (GENRE_MAX_LEN, PRICE_MAX, Client, Game, RentalStatus,
+from database import (CLIENT_SORTS, CLIENT_STATES, GAME_SORTS, GAME_STATES,
+                      RENTAL_SORTS, Database, DataError)
+from models import (GENRE_MAX_LEN, MAX_PLAYERS_LIMIT, PRICE_MAX, Client, Game,
+                    RentalStatus,
                     check_email, check_phone, check_price, check_text,
                     normalize_phone)
 from services import (ACTIVE, CANCEL_PERIOD_DAYS, MAX_ACTIVE_RENTALS, MAX_DAYS,
-                      MIN_DAYS, RentalService)
+                      MAX_PLAYER_AGE, MIN_DAYS, RentalService)
 
 APP_NAME = "Система управління прокатом настільних ігор"
 VARIANT = 10
@@ -135,16 +147,19 @@ def ask_text(prompt, required=True, default=None, check=None, normalize=None):
         return value
 
 
-def ask_int(prompt, low=None, high=None, default=None):
+def ask_int(prompt, low=None, high=None, default=None, optional=False):
     """Ціле число в межах [low, high]. При помилці питає ще раз.
 
     default: значення на порожній Enter (якщо воно в межах).
+    optional: порожній Enter повертає None (умова пошуку не потрібна, День 13).
     Приймаються лише цифри (і мінус): «2.5», «1e3», «1_000», «два» відхиляються.
     """
     while True:
         text = read(prompt)
         if not text and default is not None:
             text = str(default)
+        if not text and optional:
+            return None
         if not text:
             print("  Помилка: нічого не введено, потрібне ціле число.")
             continue
@@ -169,7 +184,7 @@ def ask_id(prompt):
     return ask_int(prompt, 1, MAX_ID)
 
 
-def ask_price(prompt, default=None):
+def ask_price(prompt, default=None, optional=False):
     """Ціна: число > 0, до PRICE_MAX, до 2 знаків після коми (50,5 або 50.5).
 
     «nan», «inf», «1e3», від'ємні і дуже великі числа відхиляються.
@@ -179,6 +194,8 @@ def ask_price(prompt, default=None):
         text = read(prompt).replace(",", ".")
         if not text and default is not None:
             return default
+        if not text and optional:
+            return None
         if not PRICE_PATTERN.fullmatch(text):
             print(f"  Помилка: «{text}» не є ціною. Приклад: 50 або 49.99.")
             continue
@@ -205,12 +222,14 @@ def ask_yes_no(question):
         print("  Помилка: введіть «так» або «ні».")
 
 
-def ask_date(prompt, low=None, high=None, default=None):
+def ask_date(prompt, low=None, high=None, default=None, optional=False):
     """Дата РРРР-ММ-ДД у межах [low, high] (BR-19). Enter: default."""
     while True:
         text = read(prompt)
         if not text and default is not None:
             return default
+        if not text and optional:
+            return None
         try:
             if not DATE_PATTERN.fullmatch(text):  # «20261210», «10.12.2026»
                 raise ValueError
@@ -923,6 +942,164 @@ def rentals_menu(service):
     })
 
 
+# ---------- пошук, фільтрація, сортування (День 13) ----------
+
+SEARCH_HINT = "Enter: умову не враховувати"
+NOTHING_FOUND = ("Нічого не знайдено. Змініть текст пошуку або приберіть "
+                 "частину умов.")
+EMPTY_DATABASE = ("У базі ще немає таких записів. Демонстраційні дані: "
+                  "python demo_data.py, потім python main.py demo.db.")
+RENTAL_STATUS_CHOICES = [([s], str(s)) for s in RentalStatus] + [
+    (list(ACTIVE), "Активні (Видано + Прострочено)")]
+ORDER_CHOICES = [(False, "за зростанням"), (True, "за спаданням")]
+
+
+def check_search_text(value):
+    RentalService.clean_search_text(value)  # до 50 символів, без керівних
+
+
+def ask_choice(label, options, empty="усі"):
+    """Вибір номером зі списку options [(значення, назва)]. Enter: None."""
+    print(f"  {label}: " + "  ".join(f"{i}. {name}"
+                                     for i, (_, name) in enumerate(options, 1)))
+    while True:
+        text = read(f"  {label} (номер, Enter — {empty}): ")
+        if not text:
+            return None
+        if INT_PATTERN.fullmatch(text) and 1 <= int(text) <= len(options):
+            return options[int(text) - 1]
+        print(f"  Помилка: введіть номер від 1 до {len(options)} або Enter.")
+
+
+def ask_sort(sorts, default):
+    """Поле і напрямок сортування. Повертає (ключ, за спаданням?, опис)."""
+    options = [(key, label) for key, (label, _) in sorts.items() if key != "id"]
+    chosen = ask_choice("Сортувати за", options, empty=sorts[default][0])
+    key, label = chosen or (default, sorts[default][0])
+    order = ask_choice("Порядок", ORDER_CHOICES, empty="за зростанням")
+    descending, order_name = order or ORDER_CHOICES[0]
+    return key, descending, f"{label}, {order_name}"
+
+
+def format_found(title, lines, conditions, sort_text):
+    """Результат пошуку: умови, сортування і знайдені записи або «нічого»."""
+    text = "Умови: " + ("; ".join(conditions) if conditions else "немає (усі записи)")
+    if not lines and not conditions:
+        return f"{text}\n{EMPTY_DATABASE}"
+    if not lines:
+        return f"{text}\n{NOTHING_FOUND}"
+    text += f"\nСортування: {sort_text}\n{title}: {len(lines)}"
+    return text + "".join(f"\n  {line}" for line in lines)
+
+
+def format_game_row(game, rentals_count):
+    return f"{game} | прокатів: {rentals_count}"
+
+
+def format_client_row(client, rentals_count, active_count, debt):
+    return (f"{client} | прокатів: {rentals_count}, на руках: {active_count}, "
+            f"борг: {debt:.2f} грн")
+
+
+def search_games(service):
+    """Ігри: текст (назва або жанр) + фільтри + сортування, SQL find_games."""
+    print(f"Пошук ігор ({SEARCH_HINT}) {CANCEL_HINT}:")
+    conditions = []
+    text = ask_text("  Назва або жанр містить: ", required=False,
+                    check=check_search_text)
+    if text:
+        conditions.append(f"назва або жанр містить «{text}»")
+    genre = ask_choice("Жанр", [(g, g) for g in service.db.list_genres()])
+    if genre:
+        conditions.append(f"жанр «{genre[0]}»")
+    players = ask_int(f"  Кількість гравців (1–{MAX_PLAYERS_LIMIT}): ", 1,
+                      MAX_PLAYERS_LIMIT, optional=True)
+    if players is not None:
+        conditions.append(f"підходить для {players} гравців")
+    max_price = ask_price("  Ціна за день не більше, грн: ", optional=True)
+    if max_price is not None:
+        conditions.append(f"ціна до {max_price:.2f} грн")
+    age = ask_int(f"  Вік наймолодшого гравця (0–{MAX_PLAYER_AGE}): ", 0,
+                  MAX_PLAYER_AGE, optional=True)
+    if age is not None:
+        conditions.append(f"дозволена з {age} років")
+    state = ask_choice("Стан", [(key, label) for key, (label, _) in GAME_STATES.items()])
+    if state:
+        conditions.append(f"стан: {state[1]}")
+    sort, descending, sort_text = ask_sort(GAME_SORTS, "title")
+    rows = service.search_games(text, genre and genre[0], players, max_price, age,
+                                state and state[0], sort, descending)
+    return format_found("Знайдено ігор", [format_game_row(*row) for row in rows],
+                        conditions, sort_text)
+
+
+def search_clients(service):
+    """Клієнти: ПІБ / телефон / email + стан клієнта + сортування."""
+    print(f"Пошук клієнтів ({SEARCH_HINT}) {CANCEL_HINT}:")
+    conditions = []
+    text = ask_text("  ПІБ, телефон або email містить: ", required=False,
+                    check=check_search_text)
+    if text:
+        conditions.append(f"ПІБ, телефон або email містить «{text}»")
+    state = ask_choice("Стан", [(key, label)
+                               for key, (label, _) in CLIENT_STATES.items()])
+    if state:
+        conditions.append(f"стан: {state[1]}")
+    sort, descending, sort_text = ask_sort(CLIENT_SORTS, "name")
+    rows = service.search_clients(text, state and state[0], sort, descending)
+    return format_found("Знайдено клієнтів", [format_client_row(*row) for row in rows],
+                        conditions, sort_text)
+
+
+def search_rentals(service):
+    """Прокати: гра / клієнт + стан прокату + дати видачі + сортування."""
+    print(f"Пошук прокатів ({SEARCH_HINT}) {CANCEL_HINT}:")
+    conditions = []
+    text = ask_text("  Назва гри, ПІБ або телефон клієнта містить: ",
+                    required=False, check=check_search_text)
+    if text:
+        conditions.append(f"гра або клієнт містить «{text}»")
+    status = ask_choice("Стан", RENTAL_STATUS_CHOICES)
+    if status:
+        conditions.append(f"стан: {status[1]}")
+    date_from = ask_date("  Видано з (РРРР-ММ-ДД): ", optional=True)
+    date_to = ask_date("  Видано по (РРРР-ММ-ДД): ", low=date_from, optional=True)
+    if date_from:
+        conditions.append(f"видано з {date_from.isoformat()}")
+    if date_to:
+        conditions.append(f"видано по {date_to.isoformat()}")
+    sort, descending, sort_text = ask_sort(RENTAL_SORTS, "issue_date")
+    rows = service.search_rentals(text, status and status[0], date_from, date_to,
+                                  sort, descending)
+    return format_found("Знайдено прокатів", [format_rental(*row) for row in rows],
+                        conditions, sort_text)
+
+
+def quick_search(service):
+    """Один текст одразу в іграх, клієнтах і прокатах."""
+    text = ask_text(f"Що шукати (назва гри, жанр, ПІБ, телефон, email) "
+                    f"{CANCEL_HINT}: ", check=check_search_text)
+    games, clients, rentals = service.quick_search(text)
+    if not (games or clients or rentals):
+        return f"За запитом «{text}» нічого не знайдено ні в іграх, ні в клієнтах, ні в прокатах."
+    parts = [f"Результати для «{text}»:"]
+    for title, rows in (("Ігри", [format_game_row(*r) for r in games]),
+                        ("Клієнти", [format_client_row(*r) for r in clients]),
+                        ("Прокати", [format_rental(*r) for r in rentals])):
+        parts.append(f"{title}: {len(rows) or 'немає'}")
+        parts += [f"  {line}" for line in rows]
+    return "\n".join(parts)
+
+
+def search_menu(service):
+    return run_submenu("Пошук, фільтрація і сортування", {
+        "1": ("Ігри: пошук, фільтр, сортування", lambda: search_games(service)),
+        "2": ("Клієнти: пошук, фільтр, сортування", lambda: search_clients(service)),
+        "3": ("Прокати: пошук, фільтр, сортування", lambda: search_rentals(service)),
+        "4": ("Швидкий пошук по всіх даних", lambda: quick_search(service)),
+    })
+
+
 # ---------- головне меню ----------
 
 def build_menu(service):
@@ -934,7 +1111,7 @@ def build_menu(service):
         "4": ("Повернути гру", lambda: return_game(service)),
         "5": ("Прострочені прокати", not_ready),
         "6": ("Сплатити штраф", lambda: pay_fine(service)),
-        "7": ("Пошук і фільтрація ігор", not_ready),
+        "7": ("Пошук, фільтрація і сортування", lambda: search_menu(service)),
         "8": ("Прокати та історія клієнта", lambda: rentals_menu(service)),
         "9": ("Статистика", not_ready),
     }
@@ -1019,4 +1196,4 @@ def main(db_path="rental.db"):
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1] if len(sys.argv) > 1 else "rental.db")  # python main.py demo.db
