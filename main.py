@@ -139,10 +139,15 @@ def stops_with_message(action):
 # ---------- введення з клавіатури ----------
 
 def read(prompt):
-    """input() з можливістю скасування: «-» або Ctrl+C -> Cancelled."""
+    """input() з можливістю скасування: «-», Ctrl+C або Ctrl+D -> Cancelled.
+
+    День 19, BUG-01: Ctrl+D (Windows: Ctrl+Z, Enter) дає EOFError; раніше його
+    ловив загальний обробник як «Непередбачену помилку». Тепер це таке саме
+    скасування, як «-» і Ctrl+C (вимога V-16).
+    """
     try:
         text = input(prompt).strip()
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, EOFError):
         print()
         raise Cancelled from None
     if text == CANCEL:
@@ -328,7 +333,7 @@ def run_action(action):
 
 
 def run_submenu(title, items):
-    """Підменю: номер -> (назва, функція). Повертається в головне меню по «0»."""
+    """Підменю: номер -> (назва, функція). Назад у головне меню: «0» або Ctrl+D (День 19)."""
     first = True
     while True:
         if not first:  # перший раз заголовок уже надрукувало головне меню
@@ -337,7 +342,11 @@ def run_submenu(title, items):
         for key, (name, _) in items.items():
             print(f"  {key}. {name}")
         print(f"  {EXIT_CHOICE}. Назад")
-        choice = input("Оберіть дію: ").strip()
+        try:
+            choice = input("Оберіть дію: ").strip()
+        except EOFError:  # День 19, BUG-01: Ctrl+D / Ctrl+Z -> назад у головне меню
+            print()
+            return None
         if choice == EXIT_CHOICE:
             return None
         if choice in items:
