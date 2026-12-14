@@ -1,0 +1,18 @@
+$ python demo_data.py
+Демонстраційну базу створено: demo.db
+  clients: 10
+  games: 15
+  rentals: 14
+  fines: 3
+  operations: 29
+Запуск меню на цій базі: python main.py demo.db
+
+$ python -c "...sqlite3..." "INSERT INTO clients (full_name, phone, registered_at) VALUES ('Дубль Телефону', '+380931112233', '2026-12-14')"
+sqlite3.IntegrityError: UNIQUE constraint failed: clients.phone
+
+$ python -c "...sqlite3..." "INSERT INTO clients (full_name, phone, registered_at) VALUES ('Тест Формату', '0931112233', '2026-12-14')"
+sqlite3.IntegrityError: Некоректні дані: телефон має бути у форматі +380XXXXXXXXX
+
+# Перевірка бази після тест-кейсу
+select count(*) from clients
+  -> 10 (очікувано 10) OK

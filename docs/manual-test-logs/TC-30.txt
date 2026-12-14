@@ -1,0 +1,20 @@
+$ python demo_data.py
+Демонстраційну базу створено: demo.db
+  clients: 10
+  games: 15
+  rentals: 14
+  fines: 3
+  operations: 29
+Запуск меню на цій базі: python main.py demo.db
+
+$ python -c "...sqlite3..." "INSERT INTO rentals (game_id, client_id, issue_date, due_date, cost, status) VALUES (999, 1, '2026-12-14', '2026-12-17', 90, 'ISSUED')"
+sqlite3.IntegrityError: FOREIGN KEY constraint failed
+
+$ python -c "...sqlite3..." "INSERT INTO fines (rental_id, days_overdue, amount) VALUES (2, 1, 10)"
+sqlite3.IntegrityError: UNIQUE constraint failed: fines.rental_id
+
+# Перевірка бази після тест-кейсу
+select count(*) from rentals
+  -> 14 (очікувано 14) OK
+select count(*) from fines
+  -> 3 (очікувано 3) OK

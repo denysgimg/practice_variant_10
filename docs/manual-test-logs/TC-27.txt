@@ -1,0 +1,20 @@
+$ python demo_data.py
+Демонстраційну базу створено: demo.db
+  clients: 10
+  games: 15
+  rentals: 14
+  fines: 3
+  operations: 29
+Запуск меню на цій базі: python main.py demo.db
+
+$ python -c "...sqlite3..." "UPDATE games SET available_copies = 5 WHERE id = 3"
+sqlite3.IntegrityError: CHECK constraint failed: available_copies BETWEEN 0 AND total_copies
+
+$ python -c "...sqlite3..." "UPDATE games SET price_per_day = 0 WHERE id = 1"
+sqlite3.IntegrityError: CHECK constraint failed: price_per_day > 0
+
+# Перевірка бази після тест-кейсу
+select available_copies from games where id=3
+  -> 0 (очікувано 0) OK
+select price_per_day from games where id=1
+  -> 60.0 (очікувано 60.0) OK
